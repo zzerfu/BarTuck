@@ -31,7 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let manager = MenuBarManager.shared
         manager.onOpenSettings = { [weak self] in
-            self?.showMainWindow()
+            self?.showMainWindow(tab: .settings)
         }
         manager.start()
 
@@ -56,7 +56,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc
     private func openMainWindow() {
-        showMainWindow()
+        showMainWindow(tab: .overview)
+    }
+
+    @objc
+    private func showAbout() {
+        showMainWindow(tab: .about)
+    }
+
+    @objc
+    private func openSettings() {
+        showMainWindow(tab: .settings)
     }
 
     @objc
@@ -69,11 +79,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MenuBarManager.shared.resetStatusItemPositions()
     }
 
-    private func showMainWindow() {
+    private func showMainWindow(tab: MainContentViewController.Tab? = nil) {
         NSApp.setActivationPolicy(.regular)
         MenuBarManager.shared.ensureToggleVisible()
         if mainWindowController == nil {
             mainWindowController = MainWindowController()
+        }
+        if let tab {
+            mainWindowController?.select(tab: tab)
         }
         NSApp.unhide(nil)
         mainWindowController?.window?.deminiaturize(nil)
@@ -88,9 +101,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "关于 BarTuck", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        let aboutItem = NSMenuItem(title: "关于 BarTuck", action: #selector(showAbout), keyEquivalent: "")
+        aboutItem.target = self
+        appMenu.addItem(aboutItem)
         appMenu.addItem(.separator())
-        let settingsItem = NSMenuItem(title: "设置…", action: #selector(openMainWindow), keyEquivalent: ",")
+        let settingsItem = NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.target = self
         appMenu.addItem(settingsItem)
         appMenu.addItem(.separator())

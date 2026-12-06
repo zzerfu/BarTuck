@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import Foundation
 
 @MainActor
@@ -13,7 +14,25 @@ final class MenuBarManager: NSObject {
         static let trailingSpacerAutosaveName = "BarTuckSpacerTail"
         static let legacyAutosaveNames = ["BarTuckSeparator", "BarTuckAlwaysHidden"]
         static let defaultTogglePreferredPosition: Double = 420.0
-        static let spacerPositionOffset: Double = 0.1
+        /// Status items sort by their preferred position value, larger values further left.
+        /// A spacer only a hair to the left of the toggle takes the slot right next to it, so
+        /// every icon that sorts further left gets pushed out first. A large offset (0.1) leaves
+        /// a whole band for foreign items to slip into — that slot is exactly the icon that
+        /// stayed visible right beside the arrow.
+        static let spacerPositionOffset: Double = 0.03
+        static let minSpacerPositionOffset: Double = 0.008
+        static let maxSpacerPositionOffset: Double = 0.12
+        static let trailingSpacerPositionOffset: Double = 0.004
+        static let minTrailingSpacerPositionOffset: Double = 0.0005
+        static let spacerTuneAttempts = 4
+        static let maxGenerationBumpsPerHide = 2
+        static let spacerOffsetDefaultsKey = "BarTuckSpacerOffset"
+        static let trailingSpacerOffsetDefaultsKey = "BarTuckTrailingSpacerOffset"
+        static let generationDefaultsKey = "BarTuckItemGeneration"
+        static let spacerGenerationDefaultsKey = "BarTuckSpacerGeneration"
+        /// Stable copy of the arrow's slot. The autosave-name generation suffix changes which
+        /// key macOS archives the slot under, so the value itself is kept here and replayed.
+        static let togglePositionDefaultsKey = "BarTuckArrowPosition"
     }
 
     private let preferences = PreferencesStore.shared
@@ -31,7 +50,6 @@ final class MenuBarManager: NSObject {
 
     private(set) var isHidden = false
     private(set) var lastCapturedItems: [TuckedMenuBarItem] = []
-    private var pendingLaunchItems: [TuckedMenuBarItem] = []
     private(set) var isCapturing = false
 
     var isFloatingBarVisible: Bool { panelController.isVisible || captureTask != nil }
@@ -44,7 +62,16 @@ final class MenuBarManager: NSObject {
     private var hideTask: Task<Void, Never>?
     private var resyncSpacerTask: Task<Void, Never>?
     private var lastAppliedTogglePosition: Double?
+    private var appliedSpacerOffset: Double = Constants.spacerPositionOffset
+    private var appliedTrailingSpacerOffset: Double = Constants.trailingSpacerPositionOffset
+    private var spacerTuneTask: Task<Void, Never>?
+    private var spacerOffsetOverride: Double?
+    private var hasResolvedSpacerOffset = false
+    private var itemGeneration = UserDefaults.standard.integer(forKey: Constants.generationDefaultsKey)
+    private var spacerGeneration = UserDefaults.standard.integer(forKey: Constants.spacerGenerationDefaultsKey)
+    private var generationBumpsThisHide = 0
     private var hasCompletedInitialScan = false
+    private var isStartupRunning = false
     /// Pids are added only from an actual termination notification. A cached menu-bar snapshot
     /// must not be dropped merely because NSRunningApplication no longer returns a live record
     /// for a helper/XPC process; macOS can keep the status item alive independently.
@@ -71,9 +98,6 @@ final class MenuBarManager: NSObject {
     func start() {
         guard !hasStarted else { return }
         hasStarted = true
-
-        ensureToggleVisible()
-        installSpacers(at: ensureTogglePreferredPosition())
 
         GlobalHotKeyManager.shared.onTrigger = { [weak self] in
             self?.handleHotKeyTriggered()
@@ -127,6 +151,8 @@ final class MenuBarManager: NSObject {
                 guard let self,
                       PermissionManager.current.accessibility,
                       !self.hasCompletedInitialScan,
+                      !self.isStartupRunning,
+                      !self.isCapturing,
                       !self.isHidden else { return }
                 await self.refreshCapturedItems()
             }
@@ -137,6 +163,13 @@ final class MenuBarManager: NSObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.resyncSpacerForActiveApp() }
+        })
+        workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.verifySpacerGeometry() }
         })
         workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification,
@@ -151,87 +184,53 @@ final class MenuBarManager: NSObject {
             }
         })
 
-        if preferences.hideOnLaunch {
-            startupTask = Task { [weak self] in
-                guard let self else { return }
-                self.trace("snapshot-begin")
-                await self.captureLaunchSnapshot()
-                self.trace("snapshot-done pending=\(self.pendingLaunchItems.count)")
-                self.createStatusItems()
-                self.applyLayout()
-                try? await Task.sleep(for: .milliseconds(350))
-                self.applyLaunchSnapshot()
-                self.trace("snapshot-applied items=\(self.lastCapturedItems.count)")
+        isStartupRunning = true
+        startupTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.isStartupRunning = false }
+            self.trace("startup-begin")
+            self.createStatusItems()
+            _ = await self.waitForToggleBoundary()
+            if PermissionManager.current.accessibility {
+                _ = await self.scanAndCaptureItems(preHideCapture: true)
+                self.trace("startup-scan-done items=\(self.lastCapturedItems.count)")
                 await self.captureFoldedPixels()
                 self.trace("folded-capture-done")
+            }
+            if self.preferences.hideOnLaunch {
                 self.hideIcons(refreshBeforeHide: false)
-            }
-        } else {
-            startupTask = Task { [weak self] in
-                guard let self else { return }
-                self.trace("snapshot-begin")
-                await self.captureLaunchSnapshot()
-                self.trace("snapshot-done pending=\(self.pendingLaunchItems.count)")
-                self.createStatusItems()
-                self.applyLayout()
-                try? await Task.sleep(for: .milliseconds(350))
-                self.applyLaunchSnapshot()
-                self.trace("snapshot-applied items=\(self.lastCapturedItems.count)")
-                if PermissionManager.current.accessibility {
-                    await self.refreshCapturedItems()
-                    self.trace("refreshed items=\(self.lastCapturedItems.count)")
-                }
-                await self.captureFoldedPixels()
-                self.trace("folded-capture-done")
+            } else {
+                NotificationCenter.default.post(name: .tuckStateDidChange, object: nil)
             }
         }
     }
 
-    private func captureLaunchSnapshot() async {
-        guard PermissionManager.current.accessibility else {
-            pendingLaunchItems = []
-            return
-        }
-        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
-        let screenBounds = MenuBarItemService.appKitToTopLeft(screen.frame)
-        let scan = itemService.scanTuckedItems(
-            boundaryTopLeftX: screenBounds.maxX,
-            screenBounds: screenBounds,
-            notchBand: notchBand(for: screen),
-            scope: .allInBand,
-            preHideCapture: true
-        )
-        pendingLaunchItems = await itemService.attachCapturedImages(
-            to: scan.items,
-            on: screen,
-            menuBarHeight: max(24, screenBounds.height)
-        )
-    }
-
-    private func applyLaunchSnapshot() {
-        guard !pendingLaunchItems.isEmpty else { return }
-        let boundary = toggleBoundaryTopLeft()
-        let screenBounds = (NSScreen.main ?? NSScreen.screens.first).map {
-            MenuBarItemService.appKitToTopLeft($0.frame)
-        }
-        let cutoff = boundary?.minX ?? (screenBounds.map { $0.maxX - 260 } ?? .greatestFiniteMagnitude)
-        // Folded items park right on top of the toggle, so their x can land on either side of
-        // the boundary; being folded already means tucked, never cut them by position.
-        // Everything left of the toggle is about to be pushed off the bar by the spacers, so it
-        // is tucked from the user's point of view even when macOS still painted it a moment ago.
-        lastCapturedItems = pendingLaunchItems
-            .filter { ($0.isSystemFolded || $0.frame.midX < cutoff) && !isBarTuckItem($0) }
-            .map { item in
-                var tucked = item
-                tucked.isSystemFolded = true
-                return tucked
+    private func waitForToggleBoundary() async -> CGRect? {
+        var boundary: CGRect?
+        for _ in 0..<10 {
+            if Task.isCancelled { return nil }
+            if let current = toggleBoundaryTopLeft() {
+                boundary = current
+                break
             }
-        pendingLaunchItems = []
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard var settled = boundary else { return nil }
+        try? await Task.sleep(for: .milliseconds(200))
+        if let updated = toggleBoundaryTopLeft(), abs(updated.minX - settled.minX) > 2 {
+            settled = updated
+            try? await Task.sleep(for: .milliseconds(200))
+            if let final = toggleBoundaryTopLeft() {
+                settled = final
+            }
+        }
+        return settled
     }
 
     func ensureToggleVisible() {
         guard let toggleItem else { return }
         toggleItem.length = Constants.toggleLength
+        toggleItem.button?.imagePosition = .imageOnly
         toggleItem.button?.isEnabled = true
         toggleItem.button?.image = UITheme.Symbol.image(
             isHidden ? "chevron.left" : "chevron.right",
@@ -281,7 +280,6 @@ final class MenuBarManager: NSObject {
         resyncSpacerTask = nil
 
         isHidden = false
-        pendingLaunchItems = []
         applyLayout()
         scheduleAutoHideIfNeeded()
         NotificationCenter.default.post(name: .tuckStateDidChange, object: nil)
@@ -437,7 +435,19 @@ final class MenuBarManager: NSObject {
             NotificationCenter.default.post(name: .tuckStateDidChange, object: nil)
             return
         }
-        _ = await scanAndCaptureItems()
+        guard !isCapturing else { return }
+        if isHidden {
+            // While hidden, spacers push tucked items off-screen and macOS 27 removes their
+            // AX nodes; temporarily lift spacers so the refresh scans and captures them live.
+            removeSpacerItem()
+            try? await Task.sleep(for: .milliseconds(380))
+            _ = await scanAndCaptureItems(preHideCapture: true)
+            if isHidden {
+                applyLayout()
+            }
+        } else {
+            _ = await scanAndCaptureItems(preHideCapture: true)
+        }
         NotificationCenter.default.post(name: .tuckStateDidChange, object: nil)
     }
 
@@ -465,10 +475,25 @@ final class MenuBarManager: NSObject {
 
         removeStatusItems()
         let defaults = UserDefaults.standard
-        let allNames = [Constants.toggleAutosaveName, Constants.spacerAutosaveName] + Constants.legacyAutosaveNames
+        let allNames = [
+            Constants.toggleAutosaveName,
+            Constants.spacerAutosaveName,
+            Constants.trailingSpacerAutosaveName
+        ] + Constants.legacyAutosaveNames
         for name in allNames {
             defaults.removeObject(forKey: preferredPositionKey(for: name))
+            defaults.removeObject(forKey: preferredPositionKey(for: saltedName(name)))
+            defaults.removeObject(forKey: preferredPositionKey(for: saltedSpacerName(name)))
         }
+        // Hand the next install clean, unarchived slots and re-measure from the default offset.
+        defaults.removeObject(forKey: Constants.togglePositionDefaultsKey)
+        defaults.removeObject(forKey: Constants.spacerOffsetDefaultsKey)
+        defaults.removeObject(forKey: Constants.trailingSpacerOffsetDefaultsKey)
+        bumpItemGeneration()
+        bumpSpacerGeneration()
+        appliedSpacerOffset = Constants.spacerPositionOffset
+        appliedTrailingSpacerOffset = Constants.trailingSpacerPositionOffset
+        hasResolvedSpacerOffset = false
 
         hasCompletedInitialScan = false
         isHidden = false
@@ -477,13 +502,19 @@ final class MenuBarManager: NSObject {
         NotificationCenter.default.post(name: .tuckStateDidChange, object: nil)
     }
 
+    private func isProcessTerminated(_ pid: pid_t) -> Bool {
+        if terminatedPIDs.contains(pid) { return true }
+        guard pid > 0 else { return false }
+        return kill(pid, 0) != 0 && errno == ESRCH
+    }
+
     private func pruneTerminatedItems() {
-        // Preserve the snapshot unless we positively observed that exact process terminate.
-        // This is what keeps the floating-bar cache alive during long menu-bar sessions.
+        // Preserve the snapshot unless the process actually terminated (either observed via
+        // notification or no longer exists per ESRCH).
         let filtered = lastCapturedItems.filter { item in
             guard !isBarTuckItem(item) else { return false }
             guard item.bundleIdentifier != "com.apple.MenuBarAgent" else { return false }
-            return !terminatedPIDs.contains(item.pid)
+            return !isProcessTerminated(item.pid)
         }
         terminatedPIDs.removeAll()
         guard filtered.count != lastCapturedItems.count else { return }
@@ -529,18 +560,59 @@ final class MenuBarManager: NSObject {
             || item.bundleIdentifier == Bundle.main.bundleIdentifier
     }
 
+    /// macOS archives each status item's slot against its autosave name: writing a new
+    /// preferred position under a name the system already knows is silently ignored, which is
+    /// why the spacer kept landing a whole icon away from the toggle. A fresh generation suffix
+    /// makes MenuBarAgent read the position we just wrote.
+    private func saltedName(_ base: String) -> String {
+        "\(base)G\(itemGeneration)"
+    }
+
+    /// Bumping the generation hands the next install a clean, unarchived autosave name. Used when
+    /// the measured layout proves the current names no longer move the way we ask them to.
+    private func bumpItemGeneration() {
+        itemGeneration += 1
+        UserDefaults.standard.set(itemGeneration, forKey: Constants.generationDefaultsKey)
+    }
+
+    private func saltedSpacerName(_ base: String) -> String {
+        "\(base)S\(spacerGeneration)"
+    }
+
+    private func bumpSpacerGeneration() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: preferredPositionKey(for: saltedSpacerName(Constants.spacerAutosaveName)))
+        defaults.removeObject(forKey: preferredPositionKey(for: saltedSpacerName(Constants.trailingSpacerAutosaveName)))
+        spacerGeneration += 1
+        defaults.set(spacerGeneration, forKey: Constants.spacerGenerationDefaultsKey)
+    }
+
     private func preferredPositionKey(for autosaveName: String) -> String {
         "NSStatusItem Preferred Position \(autosaveName)"
     }
 
     private func ensureTogglePreferredPosition() -> Double {
-        let key = preferredPositionKey(for: Constants.toggleAutosaveName)
         let defaults = UserDefaults.standard
-        if defaults.object(forKey: key) == nil {
-            defaults.set(Constants.defaultTogglePreferredPosition, forKey: key)
-            return Constants.defaultTogglePreferredPosition
+        let toggleName = toggleItem?.autosaveName ?? saltedName(Constants.toggleAutosaveName)
+        let key = preferredPositionKey(for: toggleName)
+        var value = defaults.double(forKey: Constants.togglePositionDefaultsKey)
+        if value <= 0 {
+            // First launch after a rename, or an upgrade from a build without the stable key:
+            // adopt whatever the archived slot says before falling back to the default.
+            value = defaults.object(forKey: key) != nil
+                ? defaults.double(forKey: key)
+                : Constants.defaultTogglePreferredPosition
+            defaults.set(value, forKey: Constants.togglePositionDefaultsKey)
         }
-        return defaults.double(forKey: key)
+        if defaults.object(forKey: key) == nil || abs(defaults.double(forKey: key) - value) > 0.001 {
+            defaults.set(value, forKey: key)
+        }
+        return value
+    }
+
+    /// Called when the user moves the arrow with ⌘-drag, so the new slot survives renames.
+    private func rememberTogglePreferredPosition(_ value: Double) {
+        UserDefaults.standard.set(value, forKey: Constants.togglePositionDefaultsKey)
     }
 
     private func cleanupLegacyPositionDefaults() {
@@ -551,56 +623,205 @@ final class MenuBarManager: NSObject {
     }
 
     /// A single status item longer than half the screen is dropped by MenuBarAgent, so hiding a
-    /// wide display needs two spacers. The first one is capped at half the screen; the second one
-    /// fills whatever gap is left between it and the frontmost app's menus, which leaves tucked
-    /// icons no slot to be painted in.
-    private func installSpacers(at togglePosition: Double) {
-        removeSpacerItem()
+    /// wide display needs two spacers. Both use the half-screen-safe cap and sit tightly stacked
+    /// immediately left of the toggle, leaving no preferred-position band for foreign items to slip
+    /// between them and forcing everything left of the toggle to overflow off-screen.
+    private func installSpacers(
+        at togglePosition: Double,
+        offset: Double? = nil,
+        trailingOffset: Double? = nil,
+        bumpNames: Bool = false,
+        attempt: Int = 0
+    ) {
+        spacerTuneTask?.cancel()
+        removeSpacerItem(resetGenerationBudget: attempt == 0 && !bumpNames)
+        if bumpNames {
+            bumpSpacerGeneration()
+        }
         let screen = toggleItem?.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first
-        let screenWidth = screen?.frame.width ?? 1440
-        let cap = max(300, floor(screenWidth / 2) - 40)
-        let rightEdge = togglePosition + Constants.spacerPositionOffset
+        let cap = hiddenSeparatorLength(for: screen)
+        let appliedOffset = offset ?? resolveSpacerOffset()
+        let appliedTailOffset = trailingOffset ?? appliedTrailingSpacerOffset
+        appliedSpacerOffset = appliedOffset
+        appliedTrailingSpacerOffset = appliedTailOffset
+        let rightEdge = togglePosition + appliedOffset
 
         UserDefaults.standard.set(
             rightEdge,
-            forKey: preferredPositionKey(for: Constants.spacerAutosaveName)
+            forKey: preferredPositionKey(for: saltedSpacerName(Constants.spacerAutosaveName))
         )
         let leading = NSStatusBar.system.statusItem(withLength: cap)
-        leading.autosaveName = Constants.spacerAutosaveName
+        leading.autosaveName = saltedSpacerName(Constants.spacerAutosaveName)
         neutralizeSpacer(leading)
         spacerItem = leading
+
+        UserDefaults.standard.set(
+            rightEdge + appliedTailOffset,
+            forKey: preferredPositionKey(for: saltedSpacerName(Constants.trailingSpacerAutosaveName))
+        )
+        let tail = NSStatusBar.system.statusItem(withLength: cap)
+        tail.autosaveName = saltedSpacerName(Constants.trailingSpacerAutosaveName)
+        neutralizeSpacer(tail)
+        trailingSpacerItem = tail
         lastAppliedTogglePosition = togglePosition
 
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(140))
-            guard let self, self.spacerItem === leading else { return }
-            let spacerStart = leading.button?.window?.frame.minX ?? 0
-            guard spacerStart > 0 else { return }
-            let menuEnd = self.itemService.frontMenuEndX() ?? 340
-            let usable = spacerStart - 100
-            guard usable > 24 else { return }
-            UserDefaults.standard.set(
-                rightEdge + 1,
-                forKey: self.preferredPositionKey(for: Constants.trailingSpacerAutosaveName)
-            )
-            let tail = NSStatusBar.system.statusItem(withLength: usable)
-            tail.autosaveName = Constants.trailingSpacerAutosaveName
-            self.neutralizeSpacer(tail)
-            self.trailingSpacerItem = tail
-            self.lastMenuEndX = menuEnd
+        if ProcessInfo.processInfo.environment["BARTUCK_DUMP"] == "1" {
+            let menuEnd = itemService.frontMenuEndX() ?? 340
+            lastMenuEndX = menuEnd
+            MenuBarItemService.debugDump("spacer-plan", [
+                "offset=\(appliedOffset) tailOffset=\(appliedTailOffset) spacerGen=\(spacerGeneration) leading=\(cap) tail=\(cap) menuEnd=\(menuEnd)"
+            ])
             Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(400))
-                guard let self else { return }
-                let frame = tail.button?.window?.frame ?? .zero
+                try? await Task.sleep(for: .milliseconds(420))
+                guard self != nil else { return }
+                let leadFrame = leading.button?.window?.frame ?? .zero
+                let tailFrame = tail.button?.window?.frame ?? .zero
                 MenuBarItemService.debugDump("spacer-tail", [
-                    "length=\(tail.length) window=\(Int(frame.minX)),\(Int(frame.minY)) \(Int(frame.width))x\(Int(frame.height))"
+                    "lead=\(Int(leadFrame.minX)),\(Int(leadFrame.minY)) \(Int(leadFrame.width))x\(Int(leadFrame.height))",
+                    "tail=\(Int(tailFrame.minX)),\(Int(tailFrame.minY)) \(Int(tailFrame.width))x\(Int(tailFrame.height))"
                 ])
             }
-            if ProcessInfo.processInfo.environment["BARTUCK_DUMP"] == "1" {
-                MenuBarItemService.debugDump("spacer-plan", [
-                    "leading=\(cap) tail=\(usable) spacerStart=\(spacerStart) menuEnd=\(menuEnd)"
-                ])
+        }
+        scheduleSpacerVerification(togglePosition: togglePosition, attempt: attempt)
+    }
+
+    /// The offset that keeps the spacer flush against the toggle depends on the preferred
+    /// positions the other apps happen to use, so the converged value is remembered between
+    /// launches instead of re-measured from scratch.
+    private func resolveSpacerOffset() -> Double {
+        if !hasResolvedSpacerOffset {
+            hasResolvedSpacerOffset = true
+            if let raw = ProcessInfo.processInfo.environment["BARTUCK_SPACER_OFFSET"],
+               let value = Double(raw) {
+                spacerOffsetOverride = value
+            } else {
+                let stored = UserDefaults.standard.double(forKey: Constants.spacerOffsetDefaultsKey)
+                if stored > 0 { appliedSpacerOffset = stored }
+                let storedTail = UserDefaults.standard.double(forKey: Constants.trailingSpacerOffsetDefaultsKey)
+                if storedTail > 0 && storedTail <= 0.05 { appliedTrailingSpacerOffset = storedTail }
             }
+        }
+        return spacerOffsetOverride ?? appliedSpacerOffset
+    }
+
+    /// The number one report is "the icon right beside the arrow still shows" or an icon slips
+    /// between the two spacers and stays visible in the top-left. Measure the real geometry and
+    /// tighten the offsets with fresh autosave names until neither gap nor left leak remains.
+    private func scheduleSpacerVerification(togglePosition: Double, attempt: Int) {
+        spacerTuneTask?.cancel()
+        spacerTuneTask = Task { @MainActor [weak self] in
+            // MenuBarAgent slides every status item into place over a few hundred milliseconds;
+            // sampling earlier reads a half-moved spacer and drives the tuning loop into noise.
+            try? await Task.sleep(for: .milliseconds(1100))
+            guard let self, !Task.isCancelled, self.isHidden else { return }
+            self.tuneSpacerPlacement(togglePosition: togglePosition, attempt: attempt)
+        }
+    }
+
+    private func tuneSpacerPlacement(togglePosition: Double, attempt: Int) {
+        guard ProcessInfo.processInfo.environment["BARTUCK_SPACER_TUNE"] != "0",
+              attempt < Constants.spacerTuneAttempts,
+              let spacerFrame = spacerItem?.button?.window?.frame,
+              let toggleFrame = toggleItem?.button?.window?.frame,
+              spacerFrame.width > 1, spacerFrame.minY >= 0,
+              toggleFrame.width > 1, toggleFrame.minX > 1 else { return }
+
+        let gap = toggleFrame.minX - spacerFrame.maxX
+        let flipped = spacerFrame.maxX > toggleFrame.minX + 4
+        let screenTopLeft = (toggleItem?.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first)
+            .map { MenuBarItemService.appKitToTopLeft($0.frame) }
+        let leakedLeft = screenTopLeft.map {
+            itemService.hasVisibleStatusItemLeftOf(spacerLeftX: spacerFrame.minX, screenBounds: $0)
+        } ?? false
+        MenuBarItemService.debugDump("spacer-tune", [
+            "attempt=\(attempt) offset=\(appliedSpacerOffset) tailOffset=\(appliedTrailingSpacerOffset) gap=\(Int(gap)) flipped=\(flipped) leakedLeft=\(leakedLeft) spacer=\(Int(spacerFrame.minX))-\(Int(spacerFrame.maxX)) toggle=\(Int(toggleFrame.minX))"
+        ])
+
+        guard flipped || gap > 10 || leakedLeft else {
+            if spacerOffsetOverride == nil {
+                UserDefaults.standard.set(appliedSpacerOffset, forKey: Constants.spacerOffsetDefaultsKey)
+                UserDefaults.standard.set(appliedTrailingSpacerOffset, forKey: Constants.trailingSpacerOffsetDefaultsKey)
+            }
+            return
+        }
+
+        if flipped || gap > 10 {
+            let next = flipped
+                ? min(max(appliedSpacerOffset * 1.8, 0.04), Constants.maxSpacerPositionOffset)
+                : max(appliedSpacerOffset - 0.006, Constants.minSpacerPositionOffset)
+            let moved = flipped ? next > appliedSpacerOffset : next < appliedSpacerOffset
+            if moved {
+                installSpacers(
+                    at: togglePosition,
+                    offset: next,
+                    trailingOffset: appliedTrailingSpacerOffset,
+                    bumpNames: true,
+                    attempt: attempt + 1
+                )
+                return
+            }
+        } else if leakedLeft {
+            let nextTail = max(appliedTrailingSpacerOffset * 0.4, Constants.minTrailingSpacerPositionOffset)
+            if nextTail < appliedTrailingSpacerOffset - 0.0001 {
+                installSpacers(
+                    at: togglePosition,
+                    offset: appliedSpacerOffset,
+                    trailingOffset: nextTail,
+                    bumpNames: true,
+                    attempt: attempt + 1
+                )
+                return
+            }
+            let nextLead = max(appliedSpacerOffset * 0.5, Constants.minSpacerPositionOffset)
+            if nextLead < appliedSpacerOffset - 0.0005 {
+                installSpacers(
+                    at: togglePosition,
+                    offset: nextLead,
+                    trailingOffset: Constants.minTrailingSpacerPositionOffset,
+                    bumpNames: true,
+                    attempt: attempt + 1
+                )
+                return
+            }
+        }
+
+        // Every offset still leaves the spacer misaligned: the archived slot for the
+        // current autosave names is stale, so hand the next install fresh names.
+        guard generationBumpsThisHide < Constants.maxGenerationBumpsPerHide else { return }
+        generationBumpsThisHide += 1
+        installSpacers(
+            at: togglePosition,
+            offset: Constants.spacerPositionOffset,
+            trailingOffset: Constants.trailingSpacerPositionOffset,
+            bumpNames: true,
+            attempt: 0
+        )
+    }
+
+    /// A newly launched app adds a status item that can land in the slot right beside the arrow
+    /// or between the spacers. Re-measure a moment later and re-fit if so.
+    private func verifySpacerGeometry() {
+        guard isHidden, spacerItem != nil, !isCapturing else { return }
+        spacerTuneTask?.cancel()
+        spacerTuneTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard let self, !Task.isCancelled, self.isHidden,
+                  let spacerFrame = self.spacerItem?.button?.window?.frame,
+                  let toggleFrame = self.toggleItem?.button?.window?.frame,
+                  spacerFrame.width > 1, spacerFrame.minY >= 0,
+                  toggleFrame.width > 1 else { return }
+            let gap = toggleFrame.minX - spacerFrame.maxX
+            let flipped = spacerFrame.maxX > toggleFrame.minX + 4
+            let screenTopLeft = (self.toggleItem?.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first)
+                .map { MenuBarItemService.appKitToTopLeft($0.frame) }
+            let leakedLeft = screenTopLeft.map {
+                self.itemService.hasVisibleStatusItemLeftOf(spacerLeftX: spacerFrame.minX, screenBounds: $0)
+            } ?? false
+            guard flipped || gap > 10 || leakedLeft else { return }
+            MenuBarItemService.debugDump("spacer-recheck", [
+                "gap=\(Int(gap)) flipped=\(flipped) leakedLeft=\(leakedLeft) offset=\(self.appliedSpacerOffset) tailOffset=\(self.appliedTrailingSpacerOffset)"
+            ])
+            self.tuneSpacerPlacement(togglePosition: self.ensureTogglePreferredPosition(), attempt: 0)
         }
     }
 
@@ -612,9 +833,8 @@ final class MenuBarManager: NSObject {
         button.focusRingType = .none
     }
 
-    /// The frontmost app's menus change width, which changes how much room the spacers must
-    /// cover for tucked icons to stay invisible. Re-fit the tail spacer instead of rebuilding
-    /// both, so the bar does not flash.
+    /// When the frontmost app's menus change width or spacers go missing, verify that no tucked
+    /// icons leaked into view without needlessly rebuilding spacers and flashing the bar.
     private func resyncSpacerForActiveApp() {
         guard isHidden else { return }
         spacerResyncTask?.cancel()
@@ -622,26 +842,13 @@ final class MenuBarManager: NSObject {
             try? await Task.sleep(for: .milliseconds(240))
             guard let self, !Task.isCancelled, self.isHidden else { return }
             let menuEnd = self.itemService.frontMenuEndX() ?? 340
-            guard abs(menuEnd - self.lastMenuEndX) > 10 else { return }
-            guard let spacerStart = self.spacerItem?.button?.window?.frame.minX, spacerStart > 0 else {
-                self.installSpacers(at: self.ensureTogglePreferredPosition())
-                return
-            }
-            let usable = spacerStart - 100
+            guard self.spacerItem == nil || self.trailingSpacerItem == nil
+                    || abs(menuEnd - self.lastMenuEndX) > 10 else { return }
             self.lastMenuEndX = menuEnd
-            if let tail = self.trailingSpacerItem {
-                if usable > 24 {
-                    tail.length = usable
-                    UserDefaults.standard.set(
-                        self.ensureTogglePreferredPosition() + 1,
-                        forKey: self.preferredPositionKey(for: Constants.trailingSpacerAutosaveName)
-                    )
-                } else {
-                    NSStatusBar.system.removeStatusItem(tail)
-                    self.trailingSpacerItem = nil
-                }
-            } else if usable > 24 {
+            if self.spacerItem == nil || self.trailingSpacerItem == nil {
                 self.installSpacers(at: self.ensureTogglePreferredPosition())
+            } else {
+                self.verifySpacerGeometry()
             }
         }
     }
@@ -682,7 +889,7 @@ final class MenuBarManager: NSObject {
         _ = ensureTogglePreferredPosition()
 
         let toggle = NSStatusBar.system.statusItem(withLength: Constants.toggleLength)
-        toggle.autosaveName = Constants.toggleAutosaveName
+        toggle.autosaveName = saltedName(Constants.toggleAutosaveName)
         if let button = toggle.button {
             button.imagePosition = .imageOnly
             button.title = ""
@@ -706,7 +913,12 @@ final class MenuBarManager: NSObject {
         }
     }
 
-    private func removeSpacerItem() {
+    private func removeSpacerItem(resetGenerationBudget: Bool = true) {
+        spacerTuneTask?.cancel()
+        spacerTuneTask = nil
+        if resetGenerationBudget {
+            generationBumpsThisHide = 0
+        }
         for item in [spacerItem, trailingSpacerItem].compactMap({ $0 }) {
             NSStatusBar.system.removeStatusItem(item)
         }
@@ -735,8 +947,16 @@ final class MenuBarManager: NSObject {
 
     private func handleDefaultsDidChange() {
         guard isHidden, !isCapturing, let applied = lastAppliedTogglePosition else { return }
-        let current = ensureTogglePreferredPosition()
+        let defaults = UserDefaults.standard
+        let toggleName = toggleItem?.autosaveName ?? saltedName(Constants.toggleAutosaveName)
+        let key = preferredPositionKey(for: toggleName)
+        guard defaults.object(forKey: key) != nil else { return }
+        let current = defaults.double(forKey: key)
         guard abs(current - applied) > 0.05 else { return }
+        // The user ⌘-dragged the arrow: keep the new slot for the next launch too.
+        if abs(defaults.double(forKey: Constants.togglePositionDefaultsKey) - current) > 0.05 {
+            rememberTogglePreferredPosition(current)
+        }
 
         resyncSpacerTask?.cancel()
         resyncSpacerTask = Task { [weak self] in
@@ -757,16 +977,17 @@ final class MenuBarManager: NSObject {
     /// items (FlClash/Doubao) as tucked and left items out. Anything whose slot sits left of
     /// the spacer's right edge is covered, everything to the right of it is on screen.
     private func reconcileWithSpacerCoverage(_ items: [TuckedMenuBarItem]) -> [TuckedMenuBarItem] {
-        let spacerFrame = spacerItem?.button?.window?.frame
-        let toggleFrame = toggleItem?.button?.window?.frame
-        // Right edge of everything we cover: the spacer, and never past the toggle itself —
-        // whatever sits to the right of the arrow is on screen by definition.
-        var coveredEnd = spacerFrame?.maxX ?? 0
-        if let toggleX = toggleFrame?.minX, toggleX > 1 {
-            coveredEnd = coveredEnd > 1 ? min(coveredEnd, toggleX) : toggleX
+        guard let spacerFrame = spacerItem?.button?.window?.frame, spacerFrame.width > 1 else {
+            return items
+        }
+        // Right edge of everything we cover is the spacer itself; whatever sits to the right of
+        // it — including the arrow — is on screen by definition.
+        var coveredEnd = spacerFrame.maxX
+        if let arrowEdge = toggleBoundaryTopLeft()?.minX, arrowEdge > spacerFrame.maxX {
+            coveredEnd = arrowEdge
         }
         guard coveredEnd > 24 else { return items }
-        let coveredStart = spacerFrame?.minX ?? 0
+        let coveredStart = spacerFrame.minX
         return items.map { item in
             var copy = item
             if copy.frame.midX >= coveredStart - 1 {
@@ -803,7 +1024,8 @@ final class MenuBarManager: NSObject {
                 attempts += 1
             }
             let boundary = boundaryTopLeft ?? .zero
-            let menuBarHeight = max(24, boundary.height + max(0, boundary.minY - screenTopLeft.minY))
+            let screenMenuBarHeight = max(0, targetScreen.frame.maxY - targetScreen.visibleFrame.maxY)
+            let menuBarHeight = max(38, screenMenuBarHeight, boundary.maxY - screenTopLeft.minY + 4)
             let notchBand = notchBand(for: targetScreen)
 
             let scan = itemService.scanTuckedItems(
@@ -829,8 +1051,9 @@ final class MenuBarManager: NSObject {
             hasCompletedInitialScan = true
         }
 
-        scanned = deduplicateItems(scanned).filter { !isBarTuckItem($0) }
+        scanned = deduplicateItems(scanned, allowDistinctNonOverlapping: true).filter { !isBarTuckItem($0) }
         scanned = reconcileWithSpacerCoverage(scanned)
+        scanned = reuseCapturedImages(from: lastCapturedItems, on: scanned)
         if ProcessInfo.processInfo.environment["BARTUCK_DUMP"] == "1" {
             MenuBarItemService.debugDump("final-items preHide=\(preHideCapture)", scanned.map { item in
                 "pid=\(item.pid) bundle=\(item.bundleIdentifier ?? "-") app=\(item.appName) title=\(item.title) folded=\(item.isSystemFolded) img=\(item.capturedImage != nil) frame=\(Int(item.frame.minX)),\(Int(item.frame.minY)) \(Int(item.frame.width))x\(Int(item.frame.height))"
@@ -850,7 +1073,7 @@ final class MenuBarManager: NSObject {
         }
 
         let cachedItems = lastCapturedItems.filter { item in
-            !isBarTuckItem(item) && !terminatedPIDs.contains(item.pid)
+            !isBarTuckItem(item) && !isProcessTerminated(item.pid)
         }
 
         if scanned.isEmpty {
@@ -860,7 +1083,6 @@ final class MenuBarManager: NSObject {
             return cachedItems
         }
 
-        scanned = reuseCapturedImages(from: lastCapturedItems, on: scanned)
         var merged = cachedItems
         merged.append(contentsOf: scanned)
         merged = deduplicateItems(merged)
@@ -868,10 +1090,15 @@ final class MenuBarManager: NSObject {
         return merged
     }
 
-    private func deduplicateItems(_ items: [TuckedMenuBarItem]) -> [TuckedMenuBarItem] {
+    private func deduplicateItems(
+        _ items: [TuckedMenuBarItem],
+        allowDistinctNonOverlapping: Bool = false
+    ) -> [TuckedMenuBarItem] {
         var result: [TuckedMenuBarItem] = []
         for item in items {
-            guard let index = result.firstIndex(where: { isSameLogicalItem($0, item) }) else {
+            guard let index = result.firstIndex(where: {
+                isSameLogicalItem($0, item, allowDistinctNonOverlapping: allowDistinctNonOverlapping)
+            }) else {
                 result.append(item)
                 continue
             }
@@ -886,7 +1113,11 @@ final class MenuBarManager: NSObject {
         return result
     }
 
-    private func isSameLogicalItem(_ lhs: TuckedMenuBarItem, _ rhs: TuckedMenuBarItem) -> Bool {
+    private func isSameLogicalItem(
+        _ lhs: TuckedMenuBarItem,
+        _ rhs: TuckedMenuBarItem,
+        allowDistinctNonOverlapping: Bool
+    ) -> Bool {
         if let left = lhs.axElement, let right = rhs.axElement, CFEqual(left, right) {
             return true
         }
@@ -904,6 +1135,13 @@ final class MenuBarManager: NSObject {
             return framesOverlap(lhs.frame, rhs.frame)
         }
         guard lhsBundle == rhsBundle else { return false }
+
+        if allowDistinctNonOverlapping,
+           !lhs.isSystemFolded, !rhs.isSystemFolded,
+           lhs.frame.width > 1, rhs.frame.width > 1,
+           !framesOverlap(lhs.frame, rhs.frame) {
+            return false
+        }
 
         // The same app item can be reported once through its own AXExtrasMenuBar and once
         // through MenuBarAgent, with different parked frames after folding.
@@ -1066,6 +1304,7 @@ final class MenuBarManager: NSObject {
                 toggleItem.button?.isEnabled = false
             } else {
                 toggleItem.length = Constants.toggleLength
+                toggleItem.button?.imagePosition = .imageOnly
                 toggleItem.button?.isEnabled = true
                 toggleItem.button?.image = UITheme.Symbol.image(
                     isHidden ? "chevron.left" : "chevron.right",
@@ -1083,6 +1322,22 @@ final class MenuBarManager: NSObject {
             }
         } else {
             removeSpacerItem()
+        }
+
+        if ProcessInfo.processInfo.environment["BARTUCK_DUMP"] == "1", isHidden, spacerItem != nil {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(900))
+                guard let self, self.isHidden else { return }
+                let spacer = self.spacerItem?.button?.window?.frame ?? .zero
+                let toggle = self.toggleItem?.button?.window?.frame ?? .zero
+                let tail = self.trailingSpacerItem?.button?.window?.frame ?? .zero
+                MenuBarItemService.debugDump("layout-frames", [
+                    "toggle=\(Int(toggle.minX))-\(Int(toggle.maxX))",
+                    "spacer=\(Int(spacer.minX))-\(Int(spacer.maxX))",
+                    "tail=\(Int(tail.minX))-\(Int(tail.maxX))"
+                ])
+                _ = await self.scanAndCaptureItems(preHideCapture: false)
+            }
         }
     }
 }

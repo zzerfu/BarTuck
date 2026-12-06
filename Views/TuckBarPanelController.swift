@@ -77,13 +77,16 @@ final class TuckBarPanelController: NSObject {
         let windowFrame = anchorWindow?.frame ?? anchorRect
         self.anchorHitRect = windowFrame.union(anchorRect).insetBy(dx: -4, dy: -4)
 
-        let root = buildContentView(items: items, permissions: permissions)
+        let targetScreen = screen ?? NSScreen.main ?? NSScreen.screens.first
+        let availableWidth = (targetScreen?.visibleFrame.width ?? 1440) - UITheme.Space.x4
+        let maxRowWidth = min(560, max(240, floor(availableWidth / UITheme.Space.x1) * UITheme.Space.x1))
+
+        let root = buildContentView(items: items, permissions: permissions, maxRowWidth: maxRowWidth)
         panel.contentView = root
         root.layoutSubtreeIfNeeded()
         let contentSize = root.fittingSize
         panel.setContentSize(contentSize)
 
-        let targetScreen = screen ?? NSScreen.main ?? NSScreen.screens.first
         var originX = round(anchorRect.midX - contentSize.width / 2)
         var originY = round(anchorRect.minY - UITheme.Space.x1 - contentSize.height)
 
@@ -127,7 +130,11 @@ final class TuckBarPanelController: NSObject {
         }
     }
 
-    private func buildContentView(items: [TuckedMenuBarItem], permissions: PermissionState) -> NSView {
+    private func buildContentView(
+        items: [TuckedMenuBarItem],
+        permissions: PermissionState,
+        maxRowWidth: CGFloat
+    ) -> NSView {
         let surface = SurfaceView(
             fillColor: UITheme.Color.popoverBackground,
             borderColor: UITheme.Color.borderStrong,
@@ -195,19 +202,31 @@ final class TuckBarPanelController: NSObject {
             return surface
         }
 
-        // Grid of real tucked items (up to 8 per row, 8pt spacing)
+        // Grid of real tucked items (up to 8 per row or maxRowWidth, 8pt spacing)
         let columnsPerRow = 8
-        var gridRows: [NSView] = []
-        for rowStart in stride(from: 0, to: items.count, by: columnsPerRow) {
-            let slice = Array(items[rowStart..<min(rowStart + columnsPerRow, items.count)])
-            let tiles = slice.map { item in
-                TuckItemTile(item: item) { [weak self] rightClick in
-                    self?.close()
-                    self?.onActivateItem?(item, rightClick)
-                }
+        let tiles = items.map { item in
+            TuckItemTile(item: item) { [weak self] rightClick in
+                self?.close()
+                self?.onActivateItem?(item, rightClick)
             }
-            let rowStack = UITheme.stack(tiles, orientation: .horizontal, spacing: UITheme.Space.x1, alignment: .centerY)
-            gridRows.append(rowStack)
+        }
+        var gridRows: [NSView] = []
+        var currentRow: [TuckItemTile] = []
+        var currentRowWidth: CGFloat = 0
+        for tile in tiles {
+            let exceedsCount = currentRow.count >= columnsPerRow
+            let exceedsWidth = !currentRow.isEmpty && (currentRowWidth + UITheme.Space.x1 + tile.tileWidth > maxRowWidth)
+            if exceedsCount || exceedsWidth {
+                gridRows.append(UITheme.stack(currentRow, orientation: .horizontal, spacing: UITheme.Space.x1, alignment: .centerY))
+                currentRow = [tile]
+                currentRowWidth = tile.tileWidth
+            } else {
+                currentRowWidth += (currentRow.isEmpty ? 0 : UITheme.Space.x1) + tile.tileWidth
+                currentRow.append(tile)
+            }
+        }
+        if !currentRow.isEmpty {
+            gridRows.append(UITheme.stack(currentRow, orientation: .horizontal, spacing: UITheme.Space.x1, alignment: .centerY))
         }
 
         let itemsColumn = UITheme.stack(gridRows, orientation: .vertical, spacing: UITheme.Space.x1, alignment: .leading)
@@ -289,8 +308,10 @@ final class TuckBarPanelController: NSObject {
 }
 
 private final class TuckItemTile: NSView {
+    let tileWidth: CGFloat
     private let onActivate: (Bool) -> Void
-    private let tileWidth: CGFloat
+    private let originalCapturedImage: NSImage?
+    private var lastAdaptedDark: Bool?
     private let backgroundView = SurfaceView(cornerRadius: UITheme.Space.x1)
     private let imageView = NSImageView()
     private var trackingArea: NSTrackingArea?
@@ -299,11 +320,10 @@ private final class TuckItemTile: NSView {
 
     init(item: TuckedMenuBarItem, onActivate: @escaping (Bool) -> Void) {
         self.onActivate = onActivate
-        if let captured = item.capturedImage, captured.size.width > UITheme.Space.x3 {
-            self.tileWidth = min(
-                64,
-                max(UITheme.Space.x4, ceil((captured.size.width + UITheme.Space.x2) / UITheme.Space.x1) * UITheme.Space.x1)
-            )
+        self.originalCapturedImage = item.capturedImage
+        if let captured = item.capturedImage {
+            let needed = ceil((captured.size.width + UITheme.Space.x2) / UITheme.Space.x1) * UITheme.Space.x1
+            self.tileWidth = min(128, max(UITheme.Space.x4, needed))
         } else {
             self.tileWidth = UITheme.Space.x4
         }
@@ -313,8 +333,7 @@ private final class TuckItemTile: NSView {
 
         backgroundView.pin(to: self)
 
-        if let captured = item.capturedImage {
-            imageView.image = captured
+        if item.capturedImage != nil {
             imageView.imageScaling = .scaleProportionallyDown
             imageView.translatesAutoresizingMaskIntoConstraints = false
             backgroundView.addSubview(imageView)
@@ -324,6 +343,7 @@ private final class TuckItemTile: NSView {
                 imageView.widthAnchor.constraint(lessThanOrEqualToConstant: tileWidth - UITheme.Space.x1),
                 imageView.heightAnchor.constraint(lessThanOrEqualToConstant: UITheme.Space.x3)
             ])
+            refreshCapturedImageIfNeeded()
         } else if let appIcon = item.appIcon {
             imageView.image = appIcon
             imageView.imageScaling = .scaleProportionallyUpOrDown
@@ -362,6 +382,24 @@ private final class TuckItemTile: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     override var intrinsicContentSize: NSSize { NSSize(width: tileWidth, height: UITheme.Space.x4) }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        refreshCapturedImageIfNeeded()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshCapturedImageIfNeeded()
+    }
+
+    private func refreshCapturedImageIfNeeded() {
+        guard let originalCapturedImage else { return }
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        guard lastAdaptedDark != isDark else { return }
+        lastAdaptedDark = isDark
+        imageView.image = UITheme.adaptCapturedMenuBarIcon(originalCapturedImage, for: effectiveAppearance)
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()

@@ -493,12 +493,12 @@ final class MenuBarItemService {
         // band reports a frame too, but nothing of it is really drawn there.
         let visibleSideX: CGFloat = {
             if let overflowFrame, overflowFrame.width > 1 { return overflowFrame.maxX }
-            if boundaryTopLeftX > 1, boundaryTopLeftX < screenBounds.maxX - 4 { return boundaryTopLeftX }
-            // No chevron and no toggle (the launch snapshot runs before our status items exist):
-            // anything right of the frontmost app's menus is drawn, anything parked in that menu
-            // region is not.
+            if !preHideCapture, boundaryTopLeftX > 1, boundaryTopLeftX < screenBounds.maxX - 4 {
+                return boundaryTopLeftX
+            }
+            if let notchBand { return notchBand.upperBound }
             if let menuEnd = frontMenuEndX() { return menuEnd + 8 }
-            return screenBounds.maxX - 200
+            return screenBounds.minX
         }()
         let paintedFrames: [CGRect] = agentHits.compactMap { hit in
             guard let frame = hit.frame,
@@ -630,42 +630,34 @@ final class MenuBarItemService {
         )
     }
 
-    /// One status item per app: an app's own AXExtrasMenuBar entry and the anonymous
-    /// MenuBarAgent shell describe the same slot, so only the better-labelled one survives.
+    /// One status item per slot: an app's own AXExtrasMenuBar entry and the anonymous
+    /// MenuBarAgent shell describe the same slot, so only the better-labelled one survives,
+    /// while distinct non-overlapping visible slots of the same app remain separate.
     private func deduplicateByOwner(_ items: [TuckedMenuBarItem]) -> [TuckedMenuBarItem] {
-        var result: [TuckedMenuBarItem] = []
-        var indexByBucket: [String: Int] = [:]
-
+        var merged: [TuckedMenuBarItem] = []
         for item in items {
             guard let bundle = item.bundleIdentifier, !bundle.isEmpty else {
-                result.append(item)
-                continue
-            }
-            // Keep genuinely distinct slots of the same app (different sizes or labels).
-            let bucket = "\(bundle)|\(Int(item.frame.width.rounded()))|\(Int(item.frame.height.rounded()))"
-            if indexByBucket[bucket] != nil { continue }
-            indexByBucket[bucket] = result.count
-            result.append(item)
-        }
-
-        // Second pass: an app entry that carries its own labels absorbs the anonymous shell
-        // of the same bundle and slot size.
-        var merged: [TuckedMenuBarItem] = []
-        for item in result {
-            guard let bundle = item.bundleIdentifier else {
                 merged.append(item)
                 continue
             }
             let sameSlot = merged.firstIndex { existing in
-                existing.bundleIdentifier == bundle
-                    && abs(existing.frame.width - item.frame.width) <= 2
-                    && abs(existing.frame.height - item.frame.height) <= 2
+                guard existing.bundleIdentifier == bundle else { return false }
+                if existing.isSystemFolded || item.isSystemFolded {
+                    return abs(existing.frame.width - item.frame.width) <= 2
+                        && abs(existing.frame.height - item.frame.height) <= 2
+                }
+                return framesOverlapClosely(existing.frame, item.frame)
             }
             guard let index = sameSlot else {
                 merged.append(item)
                 continue
             }
-            if isGenericItemTitle(merged[index].title), !isGenericItemTitle(item.title) {
+            let existing = merged[index]
+            if existing.isSystemFolded && !item.isSystemFolded {
+                merged[index] = item
+            } else if existing.isSystemFolded == item.isSystemFolded,
+                      isGenericItemTitle(existing.title),
+                      !isGenericItemTitle(item.title) {
                 merged[index] = item
             }
         }
@@ -988,9 +980,9 @@ final class MenuBarItemService {
                 excluding: visibleBundles
             )
         }()
-        // System extras (now playing, …) are macOS's own and have no app icon to show, so they
-        // would only add a blank tile next to the app icons.
-        if hit.identifier?.hasPrefix("com.apple.menuextra.") == true { return nil }
+        // System extras (now playing, …) when folded have no pixels or app icon to show, so
+        // only omit folded ones while keeping painted extras tucked left of the arrow.
+        if hit.identifier?.hasPrefix("com.apple.menuextra.") == true, zone == .folded { return nil }
 
         // A host node with no label, no owner and no signature match is a ghost slot macOS
         // parks in the bar while re-laying it out; listing it only adds an empty tile.
@@ -1288,10 +1280,11 @@ func withDeadline<T: Sendable>(_ milliseconds: Int, _ operation: @escaping @Send
             }
             let menubarLayer24Windows = content.windows.filter {
                 $0.windowLayer == 24
+                    && $0.owningApplication?.processID != ownPID
                     && $0.frame.height <= 64
                     && $0.frame.intersects(displayTopStrip)
             }
-            let targetWindows = statusItemWindows.isEmpty ? menubarLayer24Windows : statusItemWindows
+            let targetWindows = statusItemWindows + menubarLayer24Windows
 
             let filter: SCContentFilter
             if !targetWindows.isEmpty {
@@ -1357,6 +1350,44 @@ func withDeadline<T: Sendable>(_ milliseconds: Int, _ operation: @escaping @Send
             }
         }
         return endX > 60 ? endX : nil
+    }
+
+    /// Returns true if MenuBarAgent is still painting a foreign status item to the left of
+    /// BarTuck's leading spacer (i.e. an item slipped between the leading and tail spacers).
+    func hasVisibleStatusItemLeftOf(spacerLeftX: CGFloat, screenBounds: CGRect) -> Bool {
+        guard AXIsProcessTrusted(), spacerLeftX > screenBounds.minX + 12 else { return false }
+        var visited = Set<AXElementBox>()
+        var agentHits: [ScannedMenuBarHit] = []
+        collectMenuBarAgentHits(
+            screenBounds: screenBounds,
+            runningApps: NSWorkspace.shared.runningApplications,
+            visited: &visited,
+            into: &agentHits
+        )
+        return agentHits.contains { hit in
+            guard let frame = hit.frame,
+                  isMenuBarBandFrame(frame, screenBounds: screenBounds),
+                  frame.minX >= screenBounds.minX - 2,
+                  frame.maxX <= spacerLeftX + 6 else {
+                return false
+            }
+            if isOverflowControl(
+                identifier: hit.identifier,
+                description: hit.description ?? "",
+                title: hit.title,
+                frame: frame,
+                screenBounds: screenBounds
+            ) {
+                return false
+            }
+            if hit.description == "返回" || hit.description == "前进" {
+                return false
+            }
+            if hit.title == nil && hit.description == nil && hit.identifier == nil && frame.width > 200 {
+                return false
+            }
+            return true
+        }
     }
 
     // MARK: - Real capture of folded icons
@@ -1562,7 +1593,7 @@ func withDeadline<T: Sendable>(_ milliseconds: Int, _ operation: @escaping @Send
 
         // A parking slot hidden behind the notch or the chevron carries almost no ink;
         // reporting that as an icon would show a black or blank tile.
-        guard inkPixels >= max(24, width * height / 40),
+        guard inkPixels >= max(16, width * height / 120),
               maxX >= minX, maxY >= minY,
               (maxX - minX + 1) >= 3, (maxY - minY + 1) >= 3 else {
             return nil

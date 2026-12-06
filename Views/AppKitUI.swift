@@ -34,6 +34,14 @@ enum UITheme {
             light: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0),
             dark: NSColor(srgbRed: 0.114, green: 0.118, blue: 0.133, alpha: 1.0)
         )
+        static let cardFill = dynamic(
+            light: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.74),
+            dark: NSColor(srgbRed: 0.137, green: 0.145, blue: 0.165, alpha: 0.62)
+        )
+        static let rowHover = dynamic(
+            light: NSColor.black.withAlphaComponent(0.035),
+            dark: NSColor.white.withAlphaComponent(0.055)
+        )
         static let border = dynamic(
             light: NSColor.black.withAlphaComponent(0.08),
             dark: NSColor.white.withAlphaComponent(0.09)
@@ -82,6 +90,8 @@ enum UITheme {
         static let x4: CGFloat = 32
         static let x5: CGFloat = 40
         static let x6: CGFloat = 48
+        static let x7: CGFloat = 56
+        static let x8: CGFloat = 64
     }
 
     @MainActor
@@ -100,6 +110,143 @@ enum UITheme {
                 .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
             return source.withSymbolConfiguration(config)
         }
+    }
+
+    /// Remaps clashing edge-exposed achromatic glyphs in captured menu bar icons so
+    /// white-on-light or dark-on-dark captures remain crisp without altering chromatic accents
+    /// or interior highlights inside colorful icons.
+    static func adaptCapturedMenuBarIcon(_ image: NSImage, for appearance: NSAppearance) -> NSImage {
+        let isDarkBackground = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return image
+        }
+        let w = cgImage.width
+        let h = cgImage.height
+        guard w >= 2, h >= 2 else { return image }
+
+        let bpr = w * 4
+        var pixels = [UInt8](repeating: 0, count: h * bpr)
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: bpr,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return image
+        }
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        let count = w * h
+        var cls = [UInt8](repeating: 0, count: count)
+        var clashCount = 0
+
+        for y in 0..<h {
+            let row = y * bpr
+            for x in 0..<w {
+                let idx = y * w + x
+                let off = row + x * 4
+                let a = pixels[off + 3]
+                if a < 4 { continue }
+                let af = Float(a) / 255.0
+                let r = min(1.0, (Float(pixels[off]) / 255.0) / af)
+                let g = min(1.0, (Float(pixels[off + 1]) / 255.0) / af)
+                let b = min(1.0, (Float(pixels[off + 2]) / 255.0) / af)
+                let chroma = max(r, max(g, b)) - min(r, min(g, b))
+                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                if chroma < 0.16 && (isDarkBackground ? (luma < 0.38) : (luma > 0.62)) {
+                    cls[idx] = 1
+                    clashCount += 1
+                } else {
+                    cls[idx] = 2
+                }
+            }
+        }
+
+        guard clashCount > 0 else { return image }
+
+        var visited = [Bool](repeating: false, count: count)
+        var shouldRemap = [Bool](repeating: false, count: count)
+        var queue = [Int]()
+        queue.reserveCapacity(256)
+
+        for start in 0..<count where cls[start] == 1 && !visited[start] {
+            queue.removeAll(keepingCapacity: true)
+            var component = [Int]()
+            visited[start] = true
+            queue.append(start)
+            var head = 0
+            var borderTransparent = 0
+            var borderNonClash = 0
+
+            while head < queue.count {
+                let cur = queue[head]
+                head += 1
+                component.append(cur)
+                let cx = cur % w
+                let cy = cur / w
+
+                for dy in -1...1 {
+                    for dx in -1...1 {
+                        if dx == 0 && dy == 0 { continue }
+                        let nx = cx + dx
+                        let ny = cy + dy
+                        if nx < 0 || nx >= w || ny < 0 || ny >= h {
+                            borderTransparent += 1
+                            continue
+                        }
+                        let nidx = ny * w + nx
+                        let nc = cls[nidx]
+                        if nc == 1 {
+                            if !visited[nidx] {
+                                visited[nidx] = true
+                                queue.append(nidx)
+                            }
+                        } else if nc == 0 || pixels[nidx * 4 + 3] < 16 {
+                            borderTransparent += 1
+                        } else {
+                            borderNonClash += 1
+                        }
+                    }
+                }
+            }
+
+            let total = borderTransparent + borderNonClash
+            if total > 0 && Float(borderTransparent) / Float(total) >= 0.55 {
+                for idx in component {
+                    shouldRemap[idx] = true
+                }
+            }
+        }
+
+        let targetR: Float = isDarkBackground ? 0.949 : 0.086
+        let targetG: Float = isDarkBackground ? 0.953 : 0.094
+        let targetB: Float = isDarkBackground ? 0.965 : 0.114
+
+        var changed = false
+        for idx in 0..<count where shouldRemap[idx] {
+            let off = idx * 4
+            let a = pixels[off + 3]
+            let af = Float(a) / 255.0
+            let r = min(1.0, (Float(pixels[off]) / 255.0) / af)
+            let g = min(1.0, (Float(pixels[off + 1]) / 255.0) / af)
+            let b = min(1.0, (Float(pixels[off + 2]) / 255.0) / af)
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            let inv = 1.0 - luma
+            let nr = isDarkBackground ? max(targetR * 0.85, min(1.0, inv)) : min(0.38, max(targetR, inv))
+            let ng = isDarkBackground ? max(targetG * 0.85, min(1.0, inv)) : min(0.40, max(targetG, inv))
+            let nb = isDarkBackground ? max(targetB * 0.85, min(1.0, inv)) : min(0.44, max(targetB, inv))
+
+            pixels[off] = UInt8(max(0, min(255, (nr * af * 255.0).rounded())))
+            pixels[off + 1] = UInt8(max(0, min(255, (ng * af * 255.0).rounded())))
+            pixels[off + 2] = UInt8(max(0, min(255, (nb * af * 255.0).rounded())))
+            changed = true
+        }
+
+        guard changed, let adaptedCG = ctx.makeImage() else { return image }
+        return NSImage(cgImage: adaptedCG, size: image.size)
     }
 
     static func label(_ text: String, font: NSFont, color: NSColor = Color.textPrimary) -> NSTextField {
@@ -130,6 +277,16 @@ enum UITheme {
         view.setContentHuggingPriority(.init(1), for: .horizontal)
         view.setContentHuggingPriority(.init(1), for: .vertical)
         return view
+    }
+
+    /// Vertical stack whose children always fill the stack's width.
+    static func column(_ views: [NSView], spacing: CGFloat = Space.x1) -> NSStackView {
+        let stack = stack(views, orientation: .vertical, spacing: spacing, alignment: .leading)
+        for view in views {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+        return stack
     }
 }
 
@@ -249,10 +406,17 @@ final class HairlineView: NSView {
     }
 }
 
+@MainActor
+protocol HoverTrackable: NSView {
+    func setHovered(_ hovered: Bool)
+}
+
 final class VerticalListScrollView: NSScrollView {
     private let documentContainer = FlippedView(frame: NSRect(x: 0, y: 0, width: 480, height: 480))
     private let stackView = NSStackView()
     private var emptyView: NSView?
+    private var hoverTrackingArea: NSTrackingArea?
+    private weak var observedWindow: NSWindow?
 
     var rowSpacing: CGFloat {
         get { stackView.spacing }
@@ -264,42 +428,200 @@ final class VerticalListScrollView: NSScrollView {
         set { stackView.edgeInsets = newValue }
     }
 
-    init(rowSpacing: CGFloat = 0, listInsets: NSEdgeInsets = NSEdgeInsets()) {
+    override var scrollerStyle: NSScroller.Style {
+        get { .overlay }
+        set { super.scrollerStyle = .overlay }
+    }
+
+    init(rowSpacing: CGFloat = 0, listInsets: NSEdgeInsets = NSEdgeInsets(), maxContentWidth: CGFloat? = nil) {
         super.init(frame: .zero)
+        super.scrollerStyle = .overlay
         hasVerticalScroller = true
         autohidesScrollers = true
         drawsBackground = false
-        scrollerStyle = .overlay
         borderType = .noBorder
 
         stackView.orientation = .vertical
-        stackView.alignment = .width
+        stackView.alignment = .leading
         stackView.distribution = .fill
+        automaticallyAdjustsContentInsets = false
+        contentInsets = NSEdgeInsets()
         stackView.spacing = rowSpacing
         stackView.edgeInsets = listInsets
         stackView.translatesAutoresizingMaskIntoConstraints = false
 
         documentContainer.translatesAutoresizingMaskIntoConstraints = true
         documentContainer.addSubview(stackView)
-        let trailingConstraint = stackView.trailingAnchor.constraint(equalTo: documentContainer.trailingAnchor)
-        trailingConstraint.priority = .init(999)
-        NSLayoutConstraint.activate([
-            stackView.leadingAnchor.constraint(equalTo: documentContainer.leadingAnchor),
-            trailingConstraint,
-            stackView.topAnchor.constraint(equalTo: documentContainer.topAnchor)
-        ])
+        if let maxContentWidth {
+            let preferredWidth = stackView.widthAnchor.constraint(equalTo: documentContainer.widthAnchor)
+            preferredWidth.priority = .init(900)
+            NSLayoutConstraint.activate([
+                stackView.centerXAnchor.constraint(equalTo: documentContainer.centerXAnchor),
+                stackView.widthAnchor.constraint(lessThanOrEqualToConstant: maxContentWidth),
+                stackView.leadingAnchor.constraint(greaterThanOrEqualTo: documentContainer.leadingAnchor),
+                stackView.trailingAnchor.constraint(lessThanOrEqualTo: documentContainer.trailingAnchor),
+                preferredWidth,
+                stackView.topAnchor.constraint(equalTo: documentContainer.topAnchor)
+            ])
+        } else {
+            let trailingConstraint = stackView.trailingAnchor.constraint(equalTo: documentContainer.trailingAnchor)
+            trailingConstraint.priority = .init(999)
+            NSLayoutConstraint.activate([
+                stackView.leadingAnchor.constraint(equalTo: documentContainer.leadingAnchor),
+                trailingConstraint,
+                stackView.topAnchor.constraint(equalTo: documentContainer.topAnchor)
+            ])
+        }
 
         documentView = documentContainer
+
+        contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleScrollHoverChange(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: contentView
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleScrollHoverChange(_:)),
+            name: NSScrollView.didEndLiveScrollNotification,
+            object: self
+        )
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    isolated deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if let observedWindow {
+            NotificationCenter.default.removeObserver(
+                self,
+                name: NSWindow.didResignKeyNotification,
+                object: observedWindow
+            )
+            self.observedWindow = nil
+        }
+        if newWindow == nil {
+            clearHoverStates()
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        super.scrollerStyle = .overlay
+        if let window {
+            observedWindow = window
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleWindowDidResignKey(_:)),
+                name: NSWindow.didResignKeyNotification,
+                object: window
+            )
+        }
+    }
 
     override func layout() {
         super.layout()
         updateDocumentFrame()
     }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+            self.hoverTrackingArea = nil
+        }
+        let area = NSTrackingArea(
+            rect: contentView.frame,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        syncHoverStates()
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        syncHoverStates()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        clearHoverStates()
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        super.scrollWheel(with: event)
+        syncHoverStates()
+    }
+
+    @objc private func handleScrollHoverChange(_ notification: Notification) {
+        syncHoverStates()
+    }
+
+    @objc private func handleWindowDidResignKey(_ notification: Notification) {
+        clearHoverStates()
+    }
+
+    func syncHoverStates() {
+        guard let window, window.isVisible else {
+            clearHoverStates()
+            return
+        }
+        let screenPoint = NSEvent.mouseLocation
+        guard NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0) == window.windowNumber else {
+            clearHoverStates()
+            return
+        }
+        let windowPoint = window.convertPoint(fromScreen: screenPoint)
+        let clipPoint = contentView.convert(windowPoint, from: nil)
+        guard contentView.bounds.contains(clipPoint) else {
+            clearHoverStates()
+            return
+        }
+        syncHover(in: documentContainer, windowPoint: windowPoint)
+    }
+
+    func clearHoverStates() {
+        clearHover(in: documentContainer)
+    }
+
+    private func syncHover(in view: NSView, windowPoint: NSPoint) {
+        if let trackable = view as? HoverTrackable {
+            let localPoint = view.convert(windowPoint, from: nil)
+            let activeRect = view.bounds.intersection(view.visibleRect)
+            trackable.setHovered(!view.isHiddenOrHasHiddenAncestor && !activeRect.isNull && activeRect.contains(localPoint))
+        }
+        for child in view.subviews {
+            syncHover(in: child, windowPoint: windowPoint)
+        }
+    }
+
+    private func clearHover(in view: NSView) {
+        if let trackable = view as? HoverTrackable {
+            trackable.setHovered(false)
+        }
+        for child in view.subviews {
+            clearHover(in: child)
+        }
+    }
+
     func reload(rows: [NSView], emptyView: NSView? = nil, preserveScroll: Bool = false) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
         let savedY = contentView.bounds.origin.y
 
         stackView.arrangedSubviews.forEach {
@@ -322,12 +644,19 @@ final class VerticalListScrollView: NSScrollView {
             ])
         } else {
             stackView.isHidden = false
+            let insets = stackView.edgeInsets
             for row in rows {
                 stackView.addArrangedSubview(row)
+                row.translatesAutoresizingMaskIntoConstraints = false
+                row.widthAnchor.constraint(
+                    equalTo: stackView.widthAnchor,
+                    constant: -(insets.left + insets.right)
+                ).isActive = true
             }
         }
 
         updateDocumentFrame()
+        tile()
 
         if preserveScroll {
             let maxY = max(0, documentContainer.frame.height - contentView.bounds.height)
@@ -336,6 +665,7 @@ final class VerticalListScrollView: NSScrollView {
             contentView.scroll(to: .zero)
         }
         reflectScrolledClipView(contentView)
+        syncHoverStates()
     }
 
     func refreshLayout(preserveScroll: Bool = true) {
@@ -348,6 +678,7 @@ final class VerticalListScrollView: NSScrollView {
             contentView.scroll(to: .zero)
         }
         reflectScrolledClipView(contentView)
+        syncHoverStates()
     }
 
     private func updateDocumentFrame() {
@@ -356,6 +687,7 @@ final class VerticalListScrollView: NSScrollView {
         if abs(documentContainer.frame.width - width) > 0.5 {
             documentContainer.frame.size.width = width
         }
+        documentContainer.layoutSubtreeIfNeeded()
         let contentHeight = stackView.isHidden ? 0 : ceil(stackView.fittingSize.height)
         let targetHeight = max(viewportSize.height, contentHeight)
         if abs(documentContainer.frame.width - width) > 0.5
@@ -429,7 +761,11 @@ final class StatusDotView: NSView {
     }
 }
 
-final class ActionButton: NSView {
+// MARK: - Controls
+
+/// Flat Linear-style push button without gradients or drop shadows.
+@MainActor
+final class ActionButton: NSView, HoverTrackable {
     enum Style {
         case primary
         case secondary
@@ -438,24 +774,33 @@ final class ActionButton: NSView {
 
     var onClick: (() -> Void)?
     var isEnabled: Bool = true {
-        didSet { updateAppearance() }
+        didSet {
+            if !isEnabled {
+                isHovered = false
+                isPressed = false
+            }
+            setAccessibilityEnabled(isEnabled)
+            updateAppearance()
+        }
     }
-
     var style: Style {
         didSet { updateAppearance() }
     }
-
     var title: String {
         didSet {
-            label.stringValue = title
+            titleLabel.stringValue = title
+            setAccessibilityTitle(title)
+            setAccessibilityLabel(title)
             invalidateIntrinsicContentSize()
         }
     }
 
     private let compact: Bool
-    private let backgroundView: SurfaceView
-    private let label: NSTextField
+    private let backgroundView = SurfaceView(cornerRadius: UITheme.Space.x1)
     private let iconView = NSImageView()
+    private let titleLabel: NSTextField
+    private let contentStack: NSStackView
+    private var symbolName: String?
     private var trackingArea: NSTrackingArea?
     private var isHovered = false
     private var isPressed = false
@@ -470,55 +815,105 @@ final class ActionButton: NSView {
         self.title = title
         self.style = style
         self.compact = compact
+        self.symbolName = symbolName
         self.onClick = onClick
-        self.backgroundView = SurfaceView(cornerRadius: UITheme.Space.x1)
-        self.label = UITheme.label(
-            title,
-            font: compact ? UITheme.Font.captionMedium : UITheme.Font.bodyMedium
-        )
+        self.titleLabel = UITheme.label(title, font: compact ? UITheme.Font.captionMedium : UITheme.Font.bodyMedium)
+        self.contentStack = UITheme.stack([], orientation: .horizontal, spacing: UITheme.Space.x1, alignment: .centerY)
         super.init(frame: .zero)
-        setContentHuggingPriority(.required, for: .horizontal)
-        setContentHuggingPriority(.required, for: .vertical)
-        setContentCompressionResistancePriority(.required, for: .horizontal)
 
         backgroundView.pin(to: self)
 
-        var arranged: [NSView] = []
-        if let symbolName {
-            iconView.image = UITheme.Symbol.image(symbolName, pointSize: compact ? 11 : 13, weight: .medium)
-            iconView.imageScaling = .scaleProportionallyDown
-            iconView.setContentHuggingPriority(.required, for: .horizontal)
-            arranged.append(iconView)
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.setContentHuggingPriority(.required, for: .horizontal)
+        iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        if let symbolName, let image = Self.symbol(symbolName, compact: compact) {
+            iconView.image = image
+            iconView.isHidden = false
+        } else {
+            iconView.isHidden = true
         }
-        arranged.append(label)
 
-        let row = UITheme.stack(arranged, orientation: .horizontal, spacing: UITheme.Space.x1, alignment: .centerY)
-        let horizontalPadding: CGFloat = compact ? UITheme.Space.x1 : UITheme.Space.x2
-        row.pin(to: backgroundView, insets: NSEdgeInsets(top: 0, left: horizontalPadding, bottom: 0, right: horizontalPadding))
-        heightAnchor.constraint(equalToConstant: compact ? UITheme.Space.x3 : UITheme.Space.x4).isActive = true
+        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        contentStack.addArrangedSubview(iconView)
+        contentStack.addArrangedSubview(titleLabel)
+        contentStack.translatesAutoresizingMaskIntoConstraints = false
+        backgroundView.addSubview(contentStack)
+
+        let height = compact ? UITheme.Space.x3 : UITheme.Space.x4
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: height),
+            contentStack.leadingAnchor.constraint(equalTo: backgroundView.leadingAnchor, constant: UITheme.Space.x2),
+            contentStack.trailingAnchor.constraint(equalTo: backgroundView.trailingAnchor, constant: -UITheme.Space.x2),
+            contentStack.centerYAnchor.constraint(equalTo: backgroundView.centerYAnchor)
+        ])
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        setContentHuggingPriority(.required, for: .vertical)
 
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
+        setAccessibilityTitle(title)
         setAccessibilityLabel(title)
+        setAccessibilityEnabled(isEnabled)
         updateAppearance()
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
+    override var intrinsicContentSize: NSSize {
+        let height = compact ? UITheme.Space.x3 : UITheme.Space.x4
+        let contentWidth = contentStack.fittingSize.width
+        return NSSize(width: ceil(contentWidth + UITheme.Space.x2 * 2), height: height)
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden else { return nil }
+        return bounds.contains(convert(point, from: superview)) ? self : nil
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard isEnabled else { return false }
+        onClick?()
+        return true
+    }
+
     func setSymbol(_ symbolName: String?) {
-        if let symbolName {
-            iconView.image = UITheme.Symbol.image(symbolName, pointSize: compact ? 11 : 13, weight: .medium)
+        self.symbolName = symbolName
+        if let symbolName, let image = Self.symbol(symbolName, compact: compact) {
+            iconView.image = image
             iconView.isHidden = false
         } else {
             iconView.image = nil
             iconView.isHidden = true
         }
         invalidateIntrinsicContentSize()
+        updateAppearance()
+    }
+
+    func setHovered(_ hovered: Bool) {
+        let effective = hovered && isEnabled
+        if !effective { isPressed = false }
+        guard isHovered != effective else { return }
+        isHovered = effective
+        updateAppearance()
     }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+            self.trackingArea = nil
+        }
+        if enclosingScrollView is VerticalListScrollView { return }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
@@ -530,14 +925,20 @@ final class ActionButton: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        isHovered = true
-        updateAppearance()
+        if let list = enclosingScrollView as? VerticalListScrollView {
+            list.syncHoverStates()
+            return
+        }
+        setHovered(true)
     }
 
     override func mouseExited(with event: NSEvent) {
-        isHovered = false
+        if let list = enclosingScrollView as? VerticalListScrollView {
+            list.syncHoverStates()
+            return
+        }
         isPressed = false
-        updateAppearance()
+        setHovered(false)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -546,27 +947,43 @@ final class ActionButton: NSView {
         updateAppearance()
     }
 
+    override func mouseDragged(with event: NSEvent) {
+        guard isEnabled else { return }
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        if isPressed != inside {
+            isPressed = inside
+            updateAppearance()
+        }
+    }
+
     override func mouseUp(with event: NSEvent) {
         let wasPressed = isPressed
         isPressed = false
-        updateAppearance()
-        guard isEnabled, wasPressed else { return }
         let point = convert(event.locationInWindow, from: nil)
-        if bounds.contains(point) {
+        isHovered = isEnabled && bounds.contains(point)
+        updateAppearance()
+        if isEnabled, wasPressed, bounds.contains(point) {
             onClick?()
         }
+    }
+
+    private static func symbol(_ name: String, compact: Bool) -> NSImage? {
+        UITheme.Symbol.image(name, pointSize: compact ? 11 : 13, weight: .medium)
     }
 
     private func updateAppearance() {
         alphaValue = isEnabled ? 1.0 : 0.45
         switch style {
         case .primary:
-            backgroundView.fillColor = (isHovered || isPressed) ? UITheme.Color.accentHover : UITheme.Color.accent
             backgroundView.borderColor = nil
             backgroundView.borderWidth = 0
-            label.textColor = UITheme.Color.accentText
+            backgroundView.fillColor = (isHovered || isPressed) ? UITheme.Color.accentHover : UITheme.Color.accent
+            titleLabel.textColor = UITheme.Color.accentText
             iconView.contentTintColor = UITheme.Color.accentText
+
         case .secondary:
+            backgroundView.borderColor = UITheme.Color.borderStrong
+            backgroundView.borderWidth = 1
             if isPressed {
                 backgroundView.fillColor = UITheme.Color.surfaceActive
             } else if isHovered {
@@ -574,44 +991,49 @@ final class ActionButton: NSView {
             } else {
                 backgroundView.fillColor = UITheme.Color.surface
             }
-            backgroundView.borderColor = isHovered ? UITheme.Color.borderStrong : UITheme.Color.border
-            backgroundView.borderWidth = 1
-            label.textColor = UITheme.Color.textPrimary
-            iconView.contentTintColor = UITheme.Color.textPrimary
+            titleLabel.textColor = UITheme.Color.textPrimary
+            iconView.contentTintColor = (isHovered || isPressed) ? UITheme.Color.textPrimary : UITheme.Color.textSecondary
+
         case .ghost:
+            backgroundView.borderColor = nil
+            backgroundView.borderWidth = 0
             if isPressed {
                 backgroundView.fillColor = UITheme.Color.surfaceActive
             } else if isHovered {
-                backgroundView.fillColor = UITheme.Color.surfaceHover
+                backgroundView.fillColor = UITheme.Color.rowHover
             } else {
                 backgroundView.fillColor = .clear
             }
-            backgroundView.borderColor = nil
-            backgroundView.borderWidth = 0
-            let color = isHovered ? UITheme.Color.textPrimary : UITheme.Color.textSecondary
-            label.textColor = color
-            iconView.contentTintColor = color
+            let fg = (isHovered || isPressed) ? UITheme.Color.textPrimary : UITheme.Color.textSecondary
+            titleLabel.textColor = fg
+            iconView.contentTintColor = fg
         }
-        setAccessibilityLabel(title)
     }
 }
 
-final class IconActionButton: NSView {
+/// Borderless icon-only push button, used for header and row accessories.
+@MainActor
+final class IconActionButton: NSView, HoverTrackable {
     var onClick: (() -> Void)?
     var isEnabled: Bool = true {
-        didSet { updateAppearance() }
+        didSet {
+            button.isEnabled = isEnabled
+            if !isEnabled {
+                setHovered(false)
+            }
+        }
     }
     var tintColor: NSColor {
-        didSet { updateAppearance() }
+        didSet { button.contentTintColor = tintColor }
     }
 
     private let size: CGFloat
     private let pointSize: CGFloat
-    private let backgroundView: SurfaceView
-    private let imageView = NSImageView()
+    private let backgroundView = SurfaceView(cornerRadius: UITheme.Space.x1)
+    private let button = NSButton()
+    private var symbolName: String
     private var trackingArea: NSTrackingArea?
     private var isHovered = false
-    private var isPressed = false
 
     init(
         symbolName: String,
@@ -624,45 +1046,52 @@ final class IconActionButton: NSView {
         self.size = size
         self.pointSize = pointSize ?? (size >= 32 ? 14 : 11)
         self.tintColor = tintColor
+        self.symbolName = symbolName
         self.onClick = onClick
-        self.backgroundView = SurfaceView(cornerRadius: UITheme.Space.x1)
         super.init(frame: NSRect(origin: .zero, size: NSSize(width: size, height: size)))
-        setContentHuggingPriority(.required, for: .horizontal)
-        setContentHuggingPriority(.required, for: .vertical)
-        setContentCompressionResistancePriority(.required, for: .horizontal)
-        setContentCompressionResistancePriority(.required, for: .vertical)
 
         backgroundView.pin(to: self)
 
-        imageView.image = UITheme.Symbol.image(symbolName, pointSize: self.pointSize, weight: .regular)
-        imageView.imageScaling = .scaleProportionallyDown
-        imageView.translatesAutoresizingMaskIntoConstraints = false
-        backgroundView.addSubview(imageView)
+        button.isBordered = false
+        button.bezelStyle = .push
+        button.imagePosition = .imageOnly
+        button.contentTintColor = tintColor
+        button.toolTip = tooltip
+        button.image = Self.symbol(symbolName, pointSize: self.pointSize)
+        button.target = self
+        button.action = #selector(handleTap)
+        button.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(button)
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: size),
             heightAnchor.constraint(equalToConstant: size),
-            imageView.centerXAnchor.constraint(equalTo: backgroundView.centerXAnchor),
-            imageView.centerYAnchor.constraint(equalTo: backgroundView.centerYAnchor)
+            button.centerXAnchor.constraint(equalTo: centerXAnchor),
+            button.centerYAnchor.constraint(equalTo: centerYAnchor),
+            button.widthAnchor.constraint(equalToConstant: size),
+            button.heightAnchor.constraint(equalToConstant: size)
         ])
-
-        self.toolTip = tooltip
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
-        setAccessibilityLabel(tooltip ?? symbolName)
-        updateAppearance()
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     override var intrinsicContentSize: NSSize { NSSize(width: size, height: size) }
 
-    func setSymbol(_ symbolName: String) {
-        imageView.image = UITheme.Symbol.image(symbolName, pointSize: pointSize, weight: .regular)
+    func setHovered(_ hovered: Bool) {
+        let effective = hovered && isEnabled
+        guard isHovered != effective else { return }
+        isHovered = effective
+        backgroundView.fillColor = effective ? UITheme.Color.rowHover : .clear
     }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+            self.trackingArea = nil
+        }
+        if enclosingScrollView is VerticalListScrollView { return }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
@@ -674,294 +1103,199 @@ final class IconActionButton: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        isHovered = true
-        updateAppearance()
+        if let list = enclosingScrollView as? VerticalListScrollView {
+            list.syncHoverStates()
+            return
+        }
+        setHovered(true)
     }
 
     override func mouseExited(with event: NSEvent) {
-        isHovered = false
-        isPressed = false
-        updateAppearance()
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        guard isEnabled else { return }
-        isPressed = true
-        updateAppearance()
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        let wasPressed = isPressed
-        isPressed = false
-        updateAppearance()
-        guard isEnabled, wasPressed else { return }
-        let point = convert(event.locationInWindow, from: nil)
-        if bounds.contains(point) {
-            onClick?()
+        if let list = enclosingScrollView as? VerticalListScrollView {
+            list.syncHoverStates()
+            return
         }
+        setHovered(false)
     }
 
-    private func updateAppearance() {
-        alphaValue = isEnabled ? 1.0 : 0.35
-        if !isEnabled {
-            backgroundView.fillColor = .clear
-        } else if isPressed {
-            backgroundView.fillColor = UITheme.Color.surfaceActive
-        } else if isHovered {
-            backgroundView.fillColor = UITheme.Color.surfaceHover
-        } else {
-            backgroundView.fillColor = .clear
-        }
-        imageView.contentTintColor = (isHovered && isEnabled) ? UITheme.Color.textPrimary : tintColor
+    func setSymbol(_ symbolName: String) {
+        self.symbolName = symbolName
+        button.image = Self.symbol(symbolName, pointSize: pointSize)
+    }
+
+    private static func symbol(_ name: String, pointSize: CGFloat) -> NSImage? {
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        return image?.withSymbolConfiguration(
+            NSImage.SymbolConfiguration(pointSize: pointSize, weight: .regular)
+        )
+    }
+
+    @objc private func handleTap() {
+        onClick?()
     }
 }
 
+/// `NSSwitch` in a container so the row layout can keep treating it as a plain view.
+@MainActor
 final class LinearToggleSwitch: NSView {
     var isOn: Bool {
-        didSet { updateAppearance() }
+        get { control.state == .on }
+        set { control.state = newValue ? .on : .off }
     }
     var isEnabled: Bool = true {
-        didSet { updateAppearance() }
+        didSet { control.isEnabled = isEnabled }
     }
     var onChange: ((Bool) -> Void)?
 
-    private let track = SurfaceView(cornerRadius: UITheme.Space.x1)
-    private let thumb = SurfaceView(fillColor: .white, cornerRadius: 6)
-    private var thumbLeadingConstraint: NSLayoutConstraint?
-    private var trackingArea: NSTrackingArea?
-    private var isHovered = false
+    private let control = NSSwitch()
 
     init(isOn: Bool = false, onChange: ((Bool) -> Void)? = nil) {
-        self.isOn = isOn
         self.onChange = onChange
-        super.init(frame: NSRect(origin: .zero, size: NSSize(width: UITheme.Space.x4, height: UITheme.Space.x2)))
+        super.init(frame: .zero)
+        control.state = isOn ? .on : .off
+        control.controlSize = .small
+        control.target = self
+        control.action = #selector(handleChange)
+        control.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(control)
+        control.pin(to: self)
         setContentHuggingPriority(.required, for: .horizontal)
-        setContentHuggingPriority(.required, for: .vertical)
         setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        track.pin(to: self)
-        thumb.translatesAutoresizingMaskIntoConstraints = false
-        track.addSubview(thumb)
-
-        let leading = thumb.leadingAnchor.constraint(equalTo: track.leadingAnchor, constant: isOn ? 18 : 2)
-        self.thumbLeadingConstraint = leading
-
-        NSLayoutConstraint.activate([
-            widthAnchor.constraint(equalToConstant: UITheme.Space.x4),
-            heightAnchor.constraint(equalToConstant: UITheme.Space.x2),
-            thumb.widthAnchor.constraint(equalToConstant: 12),
-            thumb.heightAnchor.constraint(equalToConstant: 12),
-            thumb.centerYAnchor.constraint(equalTo: track.centerYAnchor),
-            leading
-        ])
-
-        setAccessibilityElement(true)
-        setAccessibilityRole(.checkBox)
-        updateAppearance()
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    override var intrinsicContentSize: NSSize { NSSize(width: UITheme.Space.x4, height: UITheme.Space.x2) }
+    override var intrinsicContentSize: NSSize { control.intrinsicContentSize }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingArea { removeTrackingArea(trackingArea) }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        isHovered = true
-        updateAppearance()
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        isHovered = false
-        updateAppearance()
-    }
-
-    override func mouseDown(with event: NSEvent) {}
-
-    override func mouseUp(with event: NSEvent) {
-        guard isEnabled else { return }
-        let point = convert(event.locationInWindow, from: nil)
-        if bounds.contains(point) {
-            isOn.toggle()
-            onChange?(isOn)
-        }
-    }
-
-    private func updateAppearance() {
-        alphaValue = isEnabled ? 1.0 : 0.4
-        thumbLeadingConstraint?.constant = isOn ? 18 : 2
-        if isOn {
-            track.fillColor = isHovered && isEnabled ? UITheme.Color.accentHover : UITheme.Color.accent
-            track.borderColor = nil
-            track.borderWidth = 0
-        } else {
-            track.fillColor = isHovered && isEnabled ? UITheme.Color.surfaceHover : UITheme.Color.surfaceActive
-            track.borderColor = UITheme.Color.borderStrong
-            track.borderWidth = 1
-        }
-        setAccessibilityValue(isOn)
+    @objc private func handleChange() {
+        onChange?(control.state == .on)
     }
 }
 
-final class LinearSegmentedControl: NSView {
+/// Borderless inline list picker matching macOS System Settings row pop-up style.
+@MainActor
+final class LinearPopUpButton: NSView, HoverTrackable {
     var selectedIndex: Int {
-        didSet { updateSegments() }
+        get { button.indexOfSelectedItem }
+        set {
+            guard button.numberOfItems > 0 else { return }
+            button.selectItem(at: max(0, min(newValue, button.numberOfItems - 1)))
+            button.sizeToFit()
+            invalidateIntrinsicContentSize()
+        }
     }
     var isEnabled: Bool = true {
         didSet {
-            alphaValue = isEnabled ? 1.0 : 0.4
-            segments.forEach { $0.isEnabled = isEnabled }
+            button.isEnabled = isEnabled
+            if !isEnabled {
+                setHovered(false)
+            }
         }
     }
     var onChange: ((Int) -> Void)?
 
-    private let track = SurfaceView(
-        fillColor: UITheme.Color.surface,
-        borderColor: UITheme.Color.border,
-        borderWidth: 1,
-        cornerRadius: UITheme.Space.x1
-    )
-    private var segments: [SegmentItemView] = []
+    private let backgroundView = SurfaceView(cornerRadius: UITheme.Space.x1)
+    private let button = NSPopUpButton(frame: .zero, pullsDown: false)
+    private var trackingArea: NSTrackingArea?
+    private var isHovered = false
 
-    init(items: [String], selectedIndex: Int = 0, compactPadding: Bool = false, onChange: ((Int) -> Void)? = nil) {
-        self.selectedIndex = max(0, min(selectedIndex, max(0, items.count - 1)))
+    init(items: [String], selectedIndex: Int = 0, onChange: ((Int) -> Void)? = nil) {
         self.onChange = onChange
         super.init(frame: .zero)
-        setContentHuggingPriority(.required, for: .horizontal)
-        setContentHuggingPriority(.required, for: .vertical)
 
-        track.pin(to: self)
-        let stack = NSStackView()
-        stack.orientation = .horizontal
-        stack.spacing = 0
-        stack.distribution = .fillEqually
-        stack.pin(to: track)
+        backgroundView.pin(to: self)
 
-        for (index, title) in items.enumerated() {
-            let item = SegmentItemView(title: title, horizontalPadding: compactPadding ? UITheme.Space.x1 : UITheme.Space.x2) { [weak self] in
-                guard let self, self.isEnabled, self.selectedIndex != index else { return }
-                self.selectedIndex = index
-                self.onChange?(index)
-            }
-            segments.append(item)
-            stack.addArrangedSubview(item)
+        button.isBordered = false
+        button.controlSize = .regular
+        button.font = UITheme.Font.body
+        button.alignment = .right
+        button.autoenablesItems = false
+        button.addItems(withTitles: items)
+        if !items.isEmpty {
+            button.selectItem(at: max(0, min(selectedIndex, items.count - 1)))
         }
-
-        heightAnchor.constraint(equalToConstant: UITheme.Space.x4).isActive = true
-        updateSegments()
+        button.target = self
+        button.action = #selector(handleChange)
+        button.sizeToFit()
+        button.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(button)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: UITheme.Space.x4),
+            button.leadingAnchor.constraint(equalTo: leadingAnchor, constant: UITheme.Space.x1),
+            button.trailingAnchor.constraint(equalTo: trailingAnchor),
+            button.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    private func updateSegments() {
-        for (index, segment) in segments.enumerated() {
-            segment.isSelected = index == selectedIndex
-        }
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: button.intrinsicContentSize.width + UITheme.Space.x1, height: UITheme.Space.x4)
     }
 
-    private final class SegmentItemView: NSView {
-        var isSelected = false {
-            didSet { updateAppearance() }
+    func setHovered(_ hovered: Bool) {
+        let effective = hovered && isEnabled
+        guard isHovered != effective else { return }
+        isHovered = effective
+        backgroundView.fillColor = effective ? UITheme.Color.rowHover : .clear
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+            self.trackingArea = nil
         }
-        var isEnabled = true {
-            didSet { updateAppearance() }
+        if enclosingScrollView is VerticalListScrollView { return }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        if let list = enclosingScrollView as? VerticalListScrollView {
+            list.syncHoverStates()
+            return
         }
-        private let onSelect: () -> Void
-        private let pill = SurfaceView(cornerRadius: UITheme.Space.x1)
-        private let label: NSTextField
-        private var trackingArea: NSTrackingArea?
-        private var isHovered = false
+        setHovered(true)
+    }
 
-        init(title: String, horizontalPadding: CGFloat, onSelect: @escaping () -> Void) {
-            self.onSelect = onSelect
-            self.label = UITheme.label(title, font: UITheme.Font.captionMedium)
-            super.init(frame: .zero)
-
-            pill.pin(to: self)
-            label.alignment = .center
-            label.translatesAutoresizingMaskIntoConstraints = false
-            pill.addSubview(label)
-            NSLayoutConstraint.activate([
-                label.leadingAnchor.constraint(equalTo: pill.leadingAnchor, constant: horizontalPadding),
-                label.trailingAnchor.constraint(equalTo: pill.trailingAnchor, constant: -horizontalPadding),
-                label.centerYAnchor.constraint(equalTo: pill.centerYAnchor)
-            ])
-            setAccessibilityElement(true)
-            setAccessibilityRole(.radioButton)
-            setAccessibilityLabel(title)
-            updateAppearance()
+    override func mouseExited(with event: NSEvent) {
+        if let list = enclosingScrollView as? VerticalListScrollView {
+            list.syncHoverStates()
+            return
         }
+        setHovered(false)
+    }
 
-        required init?(coder: NSCoder) { fatalError() }
-
-        override func updateTrackingAreas() {
-            super.updateTrackingAreas()
-            if let trackingArea { removeTrackingArea(trackingArea) }
-            let area = NSTrackingArea(
-                rect: bounds,
-                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                owner: self,
-                userInfo: nil
-            )
-            addTrackingArea(area)
-            trackingArea = area
-        }
-
-        override func mouseEntered(with event: NSEvent) {
-            isHovered = true
-            updateAppearance()
-        }
-
-        override func mouseExited(with event: NSEvent) {
-            isHovered = false
-            updateAppearance()
-        }
-
-        override func mouseDown(with event: NSEvent) {}
-
-        override func mouseUp(with event: NSEvent) {
-            guard isEnabled else { return }
-            let point = convert(event.locationInWindow, from: nil)
-            if bounds.contains(point) {
-                onSelect()
-            }
-        }
-
-        private func updateAppearance() {
-            if isSelected {
-                pill.fillColor = UITheme.Color.canvas
-                pill.borderColor = UITheme.Color.borderStrong
-                pill.borderWidth = 1
-                label.textColor = UITheme.Color.textPrimary
-            } else {
-                pill.fillColor = (isHovered && isEnabled) ? UITheme.Color.surfaceHover : .clear
-                pill.borderColor = nil
-                pill.borderWidth = 0
-                label.textColor = (isHovered && isEnabled) ? UITheme.Color.textPrimary : UITheme.Color.textSecondary
-            }
-        }
+    @objc private func handleChange() {
+        button.sizeToFit()
+        invalidateIntrinsicContentSize()
+        onChange?(button.indexOfSelectedItem)
+        (enclosingScrollView as? VerticalListScrollView)?.syncHoverStates()
     }
 }
 
 final class MenuBarSchematicView: NSView {
+    struct Thumbnail {
+        let image: NSImage
+        let isCaptured: Bool
+    }
+
     var displayMode: TuckDisplayMode = .floatingBar {
         didSet { needsDisplay = true }
     }
     var isHiddenState: Bool = true {
         didSet { needsDisplay = true }
     }
-    var tuckedThumbnails: [NSImage] = [] {
+    var tuckedThumbnails: [Thumbnail] = [] {
         didSet { needsDisplay = true }
     }
 
@@ -976,19 +1310,6 @@ final class MenuBarSchematicView: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             drawSchematic()
         }
-    }
-
-    private func aspectFitRect(for imageSize: NSSize, inside boundingRect: NSRect) -> NSRect {
-        guard imageSize.width > 0, imageSize.height > 0 else { return boundingRect }
-        let scale = min(boundingRect.width / imageSize.width, boundingRect.height / imageSize.height)
-        let drawW = imageSize.width * scale
-        let drawH = imageSize.height * scale
-        return NSRect(
-            x: boundingRect.midX - drawW / 2,
-            y: boundingRect.midY - drawH / 2,
-            width: drawW,
-            height: drawH
-        )
     }
 
     private func drawSchematic() {
@@ -1049,23 +1370,14 @@ final class MenuBarSchematicView: NSView {
         // Floating tuck bar overlay in floatingBar mode (centered in workspace)
         if displayMode == .floatingBar {
             let floatWidth = min(360, bounds.width - UITheme.Space.x4 * 2)
-            let floatHeight: CGFloat = 56
+            let floatHeight: CGFloat = UITheme.Space.x6
             let floatX = round((bounds.width - floatWidth) / 2)
             let floatY = barHeight + round((bounds.height - barHeight - floatHeight) / 2)
-            let floatRect = NSRect(x: floatX, y: floatY, width: floatWidth, height: floatHeight)
-
-            NSGraphicsContext.saveGraphicsState()
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.14)
-            shadow.shadowBlurRadius = 12
-            shadow.shadowOffset = NSSize(width: 0, height: -4)
-            shadow.set()
+            let floatRect = NSRect(x: floatX, y: floatY, width: floatWidth, height: floatHeight).insetBy(dx: 0.5, dy: 0.5)
 
             let floatPath = NSBezierPath(roundedRect: floatRect, xRadius: UITheme.Space.x1, yRadius: UITheme.Space.x1)
             UITheme.Color.popoverBackground.setFill()
             floatPath.fill()
-            NSGraphicsContext.restoreGraphicsState()
-
             UITheme.Color.borderStrong.setStroke()
             floatPath.stroke()
 
@@ -1081,16 +1393,41 @@ final class MenuBarSchematicView: NSView {
                     withAttributes: attrs
                 )
             } else {
-                let visible = Array(tuckedThumbnails.prefix(6))
-                let itemSize: CGFloat = UITheme.Space.x4
+                let targetHeight: CGFloat = UITheme.Space.x2
+                let maxItemWidth: CGFloat = UITheme.Space.x8
                 let gap: CGFloat = UITheme.Space.x2
-                let totalWidth = CGFloat(visible.count) * itemSize + CGFloat(max(0, visible.count - 1)) * gap
-                let startX = floatRect.midX - totalWidth / 2
-                let y = floatRect.midY - itemSize / 2
-                for (idx, image) in visible.enumerated() {
-                    let tileRect = NSRect(x: startX + CGFloat(idx) * (itemSize + gap), y: y, width: itemSize, height: itemSize)
-                    let drawRect = aspectFitRect(for: image.size, inside: tileRect)
-                    image.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
+                let maxTotalWidth = max(0, floatRect.width - UITheme.Space.x4)
+
+                var fitted: [(image: NSImage, size: NSSize)] = []
+                var usedWidth: CGFloat = 0
+                for thumb in tuckedThumbnails {
+                    let image = thumb.isCaptured
+                        ? UITheme.adaptCapturedMenuBarIcon(thumb.image, for: effectiveAppearance)
+                        : thumb.image
+                    guard image.size.width > 0, image.size.height > 0 else { continue }
+                    let heightScale = targetHeight / image.size.height
+                    let rawW = image.size.width * heightScale
+                    let scale = rawW > maxItemWidth ? (maxItemWidth / image.size.width) : heightScale
+                    let drawSize = NSSize(
+                        width: round(image.size.width * scale),
+                        height: round(image.size.height * scale)
+                    )
+                    let step = (fitted.isEmpty ? 0 : gap) + drawSize.width
+                    guard usedWidth + step <= maxTotalWidth else { break }
+                    usedWidth += step
+                    fitted.append((image, drawSize))
+                }
+
+                var curX = round(floatRect.midX - usedWidth / 2)
+                for entry in fitted {
+                    let drawRect = NSRect(
+                        x: round(curX),
+                        y: round(floatRect.midY - entry.size.height / 2),
+                        width: entry.size.width,
+                        height: entry.size.height
+                    )
+                    entry.image.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
+                    curX += entry.size.width + gap
                 }
             }
         } else {
