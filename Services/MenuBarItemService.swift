@@ -969,11 +969,17 @@ final class MenuBarItemService {
 
         let fallbackTitle = hit.title ?? hit.description ?? hit.help
         let isHost = hit.sourceBundleID == menuBarAgentBundleID || hit.sourceBundleID == controlCenterBundleID
+        let isSystemMenuExtra = hit.identifier?.hasPrefix("com.apple.menuextra.") == true
+        let isNowPlayingExtra = isNowPlaying(
+            identifier: hit.identifier,
+            title: fallbackTitle,
+            description: hit.description
+        )
 
         // Anonymous MenuBarAgent nodes lose every label once folded. Their slot size still
         // matches the owning app's status item, so fall back to that signature.
         let signatureOwner: NSRunningApplication? = {
-            guard isHost, ownerApp == nil else { return nil }
+            guard isHost, ownerApp == nil, !isSystemMenuExtra, fallbackTitle == nil else { return nil }
             return ownerBySignature(
                 frame: hit.frame,
                 runningApps: runningApps,
@@ -981,8 +987,8 @@ final class MenuBarItemService {
             )
         }()
         // System extras (now playing, …) when folded have no pixels or app icon to show, so
-        // only omit folded ones while keeping painted extras tucked left of the arrow.
-        if hit.identifier?.hasPrefix("com.apple.menuextra.") == true, zone == .folded { return nil }
+        // keep Now Playing while omitting other folded system extras.
+        if isSystemMenuExtra, zone == .folded, !isNowPlayingExtra { return nil }
 
         // A host node with no label, no owner and no signature match is a ghost slot macOS
         // parks in the bar while re-laying it out; listing it only adds an empty tile.
@@ -994,7 +1000,7 @@ final class MenuBarItemService {
 
         let appName = resolvedOwner?.localizedName
             ?? resolvedOwner?.bundleIdentifier
-            ?? (isHost ? "菜单栏图标" : appsByPID[hit.sourcePID]?.localizedName)
+            ?? (isHost ? (fallbackTitle?.isEmpty == false ? fallbackTitle! : "菜单栏图标") : appsByPID[hit.sourcePID]?.localizedName)
             ?? "菜单栏图标"
         let title: String = {
             if let text = fallbackTitle, !text.isEmpty { return text }
@@ -1013,8 +1019,7 @@ final class MenuBarItemService {
             title: title,
             frame: frame,
             appIcon: resolvedOwner?.icon
-                ?? (isHost ? nil : appsByPID[hit.sourcePID]?.icon)
-                ?? NSImage(named: NSImage.applicationIconName),
+                ?? (isHost ? nil : appsByPID[hit.sourcePID]?.icon),
             capturedImage: nil,
             axElement: hit.element,
             isSystemFolded: zone == .folded
@@ -1352,6 +1357,29 @@ func withDeadline<T: Sendable>(_ milliseconds: Int, _ operation: @escaping @Send
         return endX > 60 ? endX : nil
     }
 
+    private func foreignPaintedFrame(for hit: ScannedMenuBarHit, screenBounds: CGRect) -> CGRect? {
+        guard let frame = hit.frame,
+              isMenuBarBandFrame(frame, screenBounds: screenBounds) else {
+            return nil
+        }
+        if isOverflowControl(
+            identifier: hit.identifier,
+            description: hit.description ?? "",
+            title: hit.title,
+            frame: frame,
+            screenBounds: screenBounds
+        ) {
+            return nil
+        }
+        if hit.description == "返回" || hit.description == "前进" {
+            return nil
+        }
+        if hit.title == nil && hit.description == nil && hit.identifier == nil && frame.width > 200 {
+            return nil
+        }
+        return frame
+    }
+
     /// Returns true if MenuBarAgent is still painting a foreign status item to the left of
     /// BarTuck's leading spacer (i.e. an item slipped between the leading and tail spacers).
     func hasVisibleStatusItemLeftOf(spacerLeftX: CGFloat, screenBounds: CGRect) -> Bool {
@@ -1365,28 +1393,101 @@ func withDeadline<T: Sendable>(_ milliseconds: Int, _ operation: @escaping @Send
             into: &agentHits
         )
         return agentHits.contains { hit in
-            guard let frame = hit.frame,
-                  isMenuBarBandFrame(frame, screenBounds: screenBounds),
-                  frame.minX >= screenBounds.minX - 2,
-                  frame.maxX <= spacerLeftX + 6 else {
+            guard let frame = foreignPaintedFrame(for: hit, screenBounds: screenBounds) else { return false }
+            return frame.minX >= screenBounds.minX - 2 && frame.maxX <= spacerLeftX + 6
+        }
+    }
+
+    func hasOpenMenuOrPopover(excludingPID ownPID: pid_t, isolatedItemPID: pid_t?, menuBarHeight: CGFloat) -> Bool {
+        guard let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        let controlCenterPID = NSRunningApplication.runningApplications(withBundleIdentifier: controlCenterBundleID).first?.processIdentifier
+        return windowList.contains { info in
+            guard let pidNumber = info[kCGWindowOwnerPID as String] as? NSNumber else { return false }
+            let pid = pid_t(pidNumber.int32Value)
+            guard pid != ownPID,
+                  let layer = info[kCGWindowLayer as String] as? Int,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict) else {
                 return false
             }
-            if isOverflowControl(
-                identifier: hit.identifier,
-                description: hit.description ?? "",
-                title: hit.title,
-                frame: frame,
-                screenBounds: screenBounds
-            ) {
-                return false
+            if layer >= 101 && bounds.width > 20 && bounds.height > 20 {
+                return true
             }
-            if hit.description == "返回" || hit.description == "前进" {
-                return false
+            if let controlCenterPID, pid == controlCenterPID, layer >= 20, bounds.height > 60 {
+                return true
             }
-            if hit.title == nil && hit.description == nil && hit.identifier == nil && frame.width > 200 {
-                return false
+            if let isolatedItemPID, pid == isolatedItemPID, layer >= 20,
+               bounds.minY <= menuBarHeight + 24,
+               bounds.height > 40, bounds.height < 900 {
+                return true
             }
+            return false
+        }
+    }
+
+    private func isNowPlaying(identifier: String?, title: String?, description: String?) -> Bool {
+        if identifier == "com.apple.menuextra.now-playing" {
             return true
+        }
+        return [title, description].compactMap { $0 }.contains { text in
+            text == "播放中"
+                || text == "正在播放"
+                || text.caseInsensitiveCompare("Now Playing") == .orderedSame
+        }
+    }
+
+    /// Read-only zero-flash probe checking if Now Playing sits visibly right of BarTuck's toggle.
+    func hasVisibleNowPlayingItem(rightOf toggleMinX: CGFloat, screenBounds: CGRect) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        var visited = Set<AXElementBox>()
+        var agentHits: [ScannedMenuBarHit] = []
+        collectMenuBarAgentHits(
+            screenBounds: screenBounds,
+            runningApps: NSWorkspace.shared.runningApplications,
+            visited: &visited,
+            into: &agentHits
+        )
+        return agentHits.contains { hit in
+            guard isNowPlaying(identifier: hit.identifier, title: hit.title, description: hit.description),
+                  let frame = hit.frame,
+                  isMenuBarBandFrame(frame, screenBounds: screenBounds) else {
+                return false
+            }
+            return frame.midX >= toggleMinX - 2
+        }
+    }
+
+    func hasExtrasMenuBar(pid: pid_t) -> Bool {
+        guard AXIsProcessTrusted(), pid > 0 else { return false }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.2)
+        return copyElement(appElement, attribute: "AXExtrasMenuBar") != nil
+    }
+
+    func isAppVisibleRightOfToggle(pid: pid_t, toggleMinX: CGFloat, screenBounds: CGRect) -> Bool {
+        guard AXIsProcessTrusted(), pid > 0 else { return false }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.2)
+        guard let extrasBar = copyElement(appElement, attribute: "AXExtrasMenuBar") else { return false }
+        var visited = Set<AXElementBox>()
+        var hits: [ScannedMenuBarHit] = []
+        traverse(
+            element: extrasBar,
+            depth: 0,
+            maxDepth: 10,
+            sourcePID: pid,
+            sourceBundleID: nil,
+            visited: &visited,
+            results: &hits
+        )
+        return hits.contains { hit in
+            guard let frame = hit.frame,
+                  isMenuBarBandFrame(frame, screenBounds: screenBounds) else {
+                return false
+            }
+            return frame.midX >= toggleMinX - 2
         }
     }
 
@@ -1715,10 +1816,24 @@ func withDeadline<T: Sendable>(_ milliseconds: Int, _ operation: @escaping @Send
            pressOverflowIndicator(indicator) {
             try? await Task.sleep(for: .milliseconds(400))
         }
-        let (liveElement, liveFrame) = resolveLiveElementAndFrame(for: item)
-        let center = CGPoint(x: liveFrame.midX, y: liveFrame.midY)
+        var (liveElement, liveFrame) = resolveLiveElementAndFrame(for: item)
+        for attempt in 0..<4 {
+            let isUsable = liveFrame.width > 1 && liveFrame.height > 1 && liveFrame.minX >= -1
+            if liveElement != nil && isUsable {
+                break
+            }
+            if attempt < 3 {
+                try? await Task.sleep(for: .milliseconds(100))
+                (liveElement, liveFrame) = resolveLiveElementAndFrame(for: item)
+            }
+        }
+        clickResolved(element: liveElement, frame: liveFrame, rightClick: rightClick)
+    }
 
-        if liveFrame.width > 1, liveFrame.height > 1,
+    func clickResolved(element: AXUIElement?, frame: CGRect, rightClick: Bool) {
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+
+        if frame.width > 1, frame.height > 1,
            let source = CGEventSource(stateID: .hidSystemState) {
             let downType: CGEventType = rightClick ? .rightMouseDown : .leftMouseDown
             let upType: CGEventType = rightClick ? .rightMouseUp : .leftMouseUp
@@ -1739,7 +1854,7 @@ func withDeadline<T: Sendable>(_ milliseconds: Int, _ operation: @escaping @Send
             }
         }
 
-        if !rightClick, let axElement = liveElement {
+        if !rightClick, let axElement = element {
             let actions = copyActions(axElement)
             if actions.contains(kAXPressAction) {
                 AXUIElementPerformAction(axElement, kAXPressAction as CFString)
@@ -1824,7 +1939,7 @@ func withDeadline<T: Sendable>(_ milliseconds: Int, _ operation: @escaping @Send
         return appsByPID[sourcePID]
     }
 
-    private func resolveLiveElementAndFrame(for item: TuckedMenuBarItem) -> (AXUIElement?, CGRect) {
+    func resolveLiveElementAndFrame(for item: TuckedMenuBarItem) -> (AXUIElement?, CGRect) {
         func isMenuBarBand(_ frame: CGRect, allowOffscreen: Bool) -> Bool {
             let minWidth: CGFloat = allowOffscreen ? 0.5 : 1
             let minHeight: CGFloat = allowOffscreen ? 0.5 : 1
@@ -1836,8 +1951,9 @@ func withDeadline<T: Sendable>(_ milliseconds: Int, _ operation: @escaping @Send
 
         if let element = item.axElement,
            let frame = copyFrame(element),
-           isMenuBarBand(frame, allowOffscreen: true) {
-            return (element, frame.width > 1 && frame.height > 1 ? frame : item.frame)
+           isMenuBarBand(frame, allowOffscreen: false),
+           frame.minX >= -2, frame.width > 1, frame.height > 1 {
+            return (element, frame)
         }
 
         guard AXIsProcessTrusted() else {
@@ -1891,26 +2007,44 @@ func withDeadline<T: Sendable>(_ milliseconds: Int, _ operation: @escaping @Send
         }
 
         let title = item.title
-        var best: (AXUIElement, CGRect, CGFloat)?
+        let isThirdPartyOwner = item.bundleIdentifier != nil
+            && item.bundleIdentifier != menuBarAgentBundleID
+            && item.bundleIdentifier != controlCenterBundleID
+
+        var bestOwnerHit: (AXUIElement, CGRect, CGFloat)?
+        var bestBandHit: (AXUIElement, CGRect, CGFloat)?
+
         for hit in hits {
-            guard let element = hit.element else { continue }
-            let frame = hit.frame ?? .zero
-            let label = hit.title ?? hit.description ?? ""
-            if !title.isEmpty, label == title {
-                if frame.width > 1, frame.height > 1 {
-                    return (element, frame)
-                }
-                return (element, item.frame)
+            guard let element = hit.element,
+                  let frame = hit.frame,
+                  frame.width > 1, frame.height > 1 else { continue }
+            let isOnScreen = frame.minX >= -2 && isMenuBarBand(frame, allowOffscreen: false)
+            if item.isNowPlaying,
+               isNowPlaying(identifier: hit.identifier, title: hit.title, description: hit.description),
+               isOnScreen {
+                return (element, frame)
             }
-            if frame.width > 1, frame.height > 1, isMenuBarBand(frame, allowOffscreen: true) {
+            let label = hit.title ?? hit.description ?? ""
+            if !title.isEmpty, label == title, isOnScreen {
+                return (element, frame)
+            }
+            if isOnScreen {
                 let dist = abs(frame.midX - item.frame.midX) + abs(frame.midY - item.frame.midY)
-                if best == nil || dist < best!.2 {
-                    best = (element, frame, dist)
+                if isThirdPartyOwner, hit.sourcePID == item.pid {
+                    if bestOwnerHit == nil || dist < bestOwnerHit!.2 {
+                        bestOwnerHit = (element, frame, dist)
+                    }
+                }
+                if bestBandHit == nil || dist < bestBandHit!.2 {
+                    bestBandHit = (element, frame, dist)
                 }
             }
         }
-        if let best {
-            return (best.0, best.1)
+        if let bestOwnerHit {
+            return (bestOwnerHit.0, bestOwnerHit.1)
+        }
+        if let bestBandHit {
+            return (bestBandHit.0, bestBandHit.1)
         }
 
         return (item.axElement, item.frame)

@@ -53,6 +53,8 @@ final class MenuBarManager: NSObject {
     private(set) var isCapturing = false
 
     var isFloatingBarVisible: Bool { panelController.isVisible || captureTask != nil }
+    var isExpanded: Bool { !isHidden || isFloatingBarVisible }
+    var lastFloatingBarDismissAt: Date { panelController.lastDismissAt }
 
     var onOpenSettings: (() -> Void)?
 
@@ -61,6 +63,17 @@ final class MenuBarManager: NSObject {
     private var captureTask: Task<Void, Never>?
     private var hideTask: Task<Void, Never>?
     private var resyncSpacerTask: Task<Void, Never>?
+    private var dynamicRefreshTask: Task<Void, Never>?
+    private var appLaunchRefreshTask: Task<Void, Never>?
+    private let audioMonitor = AudioPlaybackMonitor()
+    private let veilController = MenuBarVeilController()
+    private var veilDismissTask: Task<Void, Never>?
+    private var emptyStripCacheTask: Task<Void, Never>?
+    private var activeVeilCoverRange: ClosedRange<CGFloat>?
+    private var activeVeilStrip: MenuBarVeilController.CapturedStrip?
+    private var needsDynamicRefresh = false
+    private var hasAttemptedNowPlayingRefreshThisPlaySession = false
+    private var hasCheckedStopRemoval = false
     private var lastAppliedTogglePosition: Double?
     private var appliedSpacerOffset: Double = Constants.spacerPositionOffset
     private var appliedTrailingSpacerOffset: Double = Constants.trailingSpacerPositionOffset
@@ -78,6 +91,7 @@ final class MenuBarManager: NSObject {
     private var terminatedPIDs = Set<pid_t>()
     private var observers: [NSObjectProtocol] = []
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
     private var hasStarted = false
 
     private override init() {
@@ -91,8 +105,15 @@ final class MenuBarManager: NSObject {
         captureTask?.cancel()
         hideTask?.cancel()
         resyncSpacerTask?.cancel()
+        dynamicRefreshTask?.cancel()
+        appLaunchRefreshTask?.cancel()
+        veilDismissTask?.cancel()
+        emptyStripCacheTask?.cancel()
+        veilController.hide()
+        audioMonitor.stop()
         observers.forEach(NotificationCenter.default.removeObserver)
         workspaceObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
+        distributedObservers.forEach(DistributedNotificationCenter.default().removeObserver)
     }
 
     func start() {
@@ -130,10 +151,7 @@ final class MenuBarManager: NSObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.isHidden else { return }
-                self.applyLayout()
-            }
+            Task { @MainActor in self?.handleEnvironmentChanged(relayout: true) }
         })
         observers.append(NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
@@ -168,8 +186,9 @@ final class MenuBarManager: NSObject {
             forName: NSWorkspace.didLaunchApplicationNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in self?.verifySpacerGeometry() }
+        ) { [weak self] notification in
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            Task { @MainActor in self?.handleApplicationLaunched(app) }
         })
         workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification,
@@ -181,8 +200,40 @@ final class MenuBarManager: NSObject {
                 guard let self else { return }
                 self.terminatedPIDs.insert(app.processIdentifier)
                 self.pruneTerminatedItems()
+                if self.isHidden && self.hasCachedNowPlayingItem() && !self.audioMonitor.isPlaying {
+                    self.dynamicRefreshTask?.cancel()
+                    self.dynamicRefreshTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(1200))
+                        guard let self,
+                              !Task.isCancelled,
+                              self.isHidden,
+                              !self.audioMonitor.isPlaying,
+                              self.hasCachedNowPlayingItem() else { return }
+                        await self.runDynamicRefreshIfSafe(retryForNowPlaying: false)
+                    }
+                }
             }
         })
+
+        workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.handleEnvironmentChanged(relayout: false) }
+        })
+        distributedObservers.append(DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.handleEnvironmentChanged(relayout: false) }
+        })
+
+        audioMonitor.onPlaybackStateChanged = { [weak self] isPlaying in
+            self?.handleAudioPlaybackChanged(isPlaying)
+        }
+        audioMonitor.start()
 
         isStartupRunning = true
         startupTask = Task { [weak self] in
@@ -245,9 +296,15 @@ final class MenuBarManager: NSObject {
         captureTask?.cancel()
 
         if !isHidden && preferences.displayMode == .inlineExpand && !lastCapturedItems.isEmpty {
+            let veiled = beginVeiledHideIfPossible()
             isHidden = true
             applyLayout()
             NotificationCenter.default.post(name: .tuckStateDidChange, object: nil)
+            if veiled {
+                scheduleVeilDismissAfterSpacersSettle()
+            } else {
+                scheduleEmptyStripCache(delayMs: 900)
+            }
             return
         }
 
@@ -258,18 +315,30 @@ final class MenuBarManager: NSObject {
                 _ = await self.scanAndCaptureItems(preHideCapture: true)
                 self.hideTask = nil
                 guard !Task.isCancelled else { return }
+                let veiled = self.beginVeiledHideIfPossible()
                 self.isHidden = true
                 self.applyLayout()
                 NotificationCenter.default.post(name: .tuckStateDidChange, object: nil)
+                if veiled {
+                    self.scheduleVeilDismissAfterSpacersSettle()
+                } else {
+                    self.scheduleEmptyStripCache(delayMs: 900)
+                }
             }
             return
         }
 
         hideTask?.cancel()
         hideTask = nil
+        let veiled = beginVeiledHideIfPossible()
         isHidden = true
         applyLayout()
         NotificationCenter.default.post(name: .tuckStateDidChange, object: nil)
+        if veiled {
+            scheduleVeilDismissAfterSpacersSettle()
+        } else {
+            scheduleEmptyStripCache(delayMs: 900)
+        }
     }
 
     func expandIcons() {
@@ -278,6 +347,7 @@ final class MenuBarManager: NSObject {
         hideTask = nil
         resyncSpacerTask?.cancel()
         resyncSpacerTask = nil
+        clearVeilState()
 
         isHidden = false
         applyLayout()
@@ -340,19 +410,36 @@ final class MenuBarManager: NSObject {
             return
         }
 
+        let shouldRefreshNow = needsDynamicRefresh
+            || (audioMonitor.isPlaying
+                && !hasCachedNowPlayingItem()
+                && !isNowPlayingVisibleRightOfToggle()
+                && !hasAttemptedNowPlayingRefreshThisPlaySession)
+
         // Cached items are captured before hiding, so they are already the correct set for
-        // this open cycle. Do not launch a screen-capture scan on the main actor here: while
-        // that scan runs, a quick click on the toggle is queued and the panel appears to
-        // refuse to close. Only scan when there is no cache at all.
-        if !lastCapturedItems.isEmpty {
+        // this open cycle. Do not launch a screen-capture scan on the main actor here unless a
+        // dynamic status item (such as Now Playing) still needs to be picked up.
+        if !lastCapturedItems.isEmpty && !shouldRefreshNow {
             presentFloatingPanel(permissions: permissions)
             return
         }
 
+        dynamicRefreshTask?.cancel()
+        needsDynamicRefresh = false
+        if audioMonitor.isPlaying {
+            hasAttemptedNowPlayingRefreshThisPlaySession = true
+        }
+        let shouldUseRefresh = isHidden && shouldRefreshNow
+
         captureTask = Task { [weak self] in
             guard let self else { return }
-            _ = await self.scanAndCaptureItems()
+            if shouldUseRefresh {
+                await self.refreshCapturedItems()
+            } else {
+                _ = await self.scanAndCaptureItems()
+            }
             guard !Task.isCancelled, self.floatingBarGeneration == generation else { return }
+            self.captureTask = nil
             self.presentFloatingPanel(permissions: PermissionManager.current)
         }
     }
@@ -439,16 +526,182 @@ final class MenuBarManager: NSObject {
         if isHidden {
             // While hidden, spacers push tucked items off-screen and macOS 27 removes their
             // AX nodes; temporarily lift spacers so the refresh scans and captures them live.
+            var veiledForRefresh = false
+            if PermissionManager.current.screenRecording,
+               let screen = toggleItem?.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first,
+               let boundary = toggleBoundaryTopLeft() {
+                let metrics = menuBarMetrics(for: screen)
+                let leftX = stripCaptureMinX(for: screen, metrics: metrics, extraMargin: 6)
+                if boundary.minX - leftX >= 8,
+                   let strip = await veilController.captureEmptyStrip(
+                       on: screen,
+                       leftX: leftX,
+                       rightX: boundary.minX,
+                       menuBarHeight: metrics.menuBarHeight
+                   ) {
+                    veilController.showFull(
+                        coverMinX: leftX,
+                        coverMaxX: boundary.minX,
+                        using: strip,
+                        ignoresMouseEvents: true,
+                        onClick: nil
+                    )
+                    activeVeilStrip = strip
+                    activeVeilCoverRange = leftX...boundary.minX
+                    veiledForRefresh = true
+                }
+            }
             removeSpacerItem()
             try? await Task.sleep(for: .milliseconds(380))
             _ = await scanAndCaptureItems(preHideCapture: true)
             if isHidden {
                 applyLayout()
+                if veiledForRefresh {
+                    scheduleVeilDismissAfterSpacersSettle()
+                } else {
+                    scheduleEmptyStripCache(delayMs: 900)
+                }
+            } else if veiledForRefresh {
+                veilController.hide()
+                activeVeilStrip = nil
+                activeVeilCoverRange = nil
             }
         } else {
             _ = await scanAndCaptureItems(preHideCapture: true)
         }
         NotificationCenter.default.post(name: .tuckStateDidChange, object: nil)
+    }
+
+    private func hasCachedNowPlayingItem() -> Bool {
+        lastCapturedItems.contains(where: \.isNowPlaying)
+    }
+
+    private func isNowPlayingVisibleRightOfToggle() -> Bool {
+        guard let boundary = toggleBoundaryTopLeft(),
+              let screen = toggleItem?.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first else {
+            return false
+        }
+        let screenBounds = MenuBarItemService.appKitToTopLeft(screen.frame)
+        return itemService.hasVisibleNowPlayingItem(rightOf: boundary.minX, screenBounds: screenBounds)
+    }
+
+    private func handleAudioPlaybackChanged(_ isPlaying: Bool) {
+        if isPlaying {
+            hasAttemptedNowPlayingRefreshThisPlaySession = false
+            hasCheckedStopRemoval = false
+            dynamicRefreshTask?.cancel()
+            guard isHidden,
+                  PermissionManager.current.accessibility,
+                  !hasCachedNowPlayingItem(),
+                  !isNowPlayingVisibleRightOfToggle() else {
+                return
+            }
+            needsDynamicRefresh = true
+            dynamicRefreshTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(1600))
+                guard let self,
+                      !Task.isCancelled,
+                      self.isHidden,
+                      self.audioMonitor.isPlaying,
+                      !self.hasCachedNowPlayingItem(),
+                      !self.isNowPlayingVisibleRightOfToggle() else {
+                    return
+                }
+                await self.runDynamicRefreshIfSafe(retryForNowPlaying: true)
+            }
+        } else {
+            dynamicRefreshTask?.cancel()
+            if !hasCachedNowPlayingItem() {
+                needsDynamicRefresh = false
+                return
+            }
+            guard isHidden,
+                  PermissionManager.current.accessibility,
+                  !hasCheckedStopRemoval else {
+                return
+            }
+            dynamicRefreshTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(4000))
+                guard let self,
+                      !Task.isCancelled,
+                      self.isHidden,
+                      !self.audioMonitor.isPlaying,
+                      self.hasCachedNowPlayingItem() else {
+                    return
+                }
+                self.hasCheckedStopRemoval = true
+                await self.runDynamicRefreshIfSafe(retryForNowPlaying: false)
+            }
+        }
+    }
+
+    private func handleApplicationLaunched(_ app: NSRunningApplication?) {
+        verifySpacerGeometry()
+        guard let app,
+              app.activationPolicy != .prohibited,
+              app.bundleIdentifier != Bundle.main.bundleIdentifier,
+              isHidden,
+              PermissionManager.current.accessibility else {
+            return
+        }
+        appLaunchRefreshTask?.cancel()
+        appLaunchRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard let self,
+                  !Task.isCancelled,
+                  self.isHidden,
+                  !app.isTerminated,
+                  !self.lastCapturedItems.contains(where: { $0.pid == app.processIdentifier }),
+                  self.itemService.hasExtrasMenuBar(pid: app.processIdentifier) else {
+                return
+            }
+            if let boundary = self.toggleBoundaryTopLeft(),
+               let screen = self.toggleItem?.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first {
+                let screenBounds = MenuBarItemService.appKitToTopLeft(screen.frame)
+                if self.itemService.isAppVisibleRightOfToggle(
+                    pid: app.processIdentifier,
+                    toggleMinX: boundary.minX,
+                    screenBounds: screenBounds
+                ) {
+                    return
+                }
+            }
+            self.needsDynamicRefresh = true
+            await self.runDynamicRefreshIfSafe(retryForNowPlaying: false)
+        }
+    }
+
+    private func runDynamicRefreshIfSafe(retryForNowPlaying: Bool) async {
+        guard !isCapturing,
+              !panelController.isVisible,
+              !NSEvent.modifierFlags.contains(.command) else {
+            needsDynamicRefresh = true
+            return
+        }
+        needsDynamicRefresh = false
+        if retryForNowPlaying {
+            hasAttemptedNowPlayingRefreshThisPlaySession = true
+        }
+        await refreshCapturedItems()
+
+        if retryForNowPlaying,
+           !hasCachedNowPlayingItem(),
+           audioMonitor.isPlaying,
+           !isNowPlayingVisibleRightOfToggle(),
+           isHidden {
+            try? await Task.sleep(for: .milliseconds(2500))
+            guard !Task.isCancelled,
+                  isHidden,
+                  audioMonitor.isPlaying,
+                  !hasCachedNowPlayingItem(),
+                  !isNowPlayingVisibleRightOfToggle(),
+                  !isCapturing,
+                  !panelController.isVisible,
+                  !NSEvent.modifierFlags.contains(.command) else {
+                return
+            }
+            await refreshCapturedItems()
+        }
     }
 
     func activateTuckedItem(_ item: TuckedMenuBarItem, rightClick: Bool) {
@@ -465,6 +718,143 @@ final class MenuBarManager: NSObject {
         }
     }
 
+    // MARK: - Veil & Strip Cache Helpers
+
+    private func menuBarMetrics(for screen: NSScreen) -> (screenTopLeft: CGRect, menuBarHeight: CGFloat, displayID: UInt32, isDark: Bool) {
+        let screenTopLeft = MenuBarItemService.appKitToTopLeft(screen.frame)
+        let rawHeight = screen.frame.maxY - screen.visibleFrame.maxY
+        let boundaryHeight = toggleBoundaryTopLeft().map { ($0.maxY - screenTopLeft.minY) + 3 } ?? 0
+        let menuBarHeight = rawHeight >= 20 ? rawHeight : max(24, boundaryHeight)
+        let displayID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
+        let isDark = (NSApp?.effectiveAppearance ?? NSAppearance.currentDrawing())
+            .bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return (screenTopLeft, menuBarHeight, displayID, isDark)
+    }
+
+    private func stripCaptureMinX(
+        for screen: NSScreen,
+        metrics: (screenTopLeft: CGRect, menuBarHeight: CGFloat, displayID: UInt32, isDark: Bool),
+        extraMargin: CGFloat
+    ) -> CGFloat {
+        let notchRight = notchBand(for: screen)?.upperBound ?? metrics.screenTopLeft.minX
+        let menuEnd = (itemService.frontMenuEndX() ?? 0) + extraMargin
+        return max(metrics.screenTopLeft.minX, notchRight, menuEnd)
+    }
+
+    private func handleEnvironmentChanged(relayout: Bool) {
+        veilController.invalidateCache()
+        guard isHidden else { return }
+        if relayout {
+            applyLayout()
+        }
+        scheduleEmptyStripCache(delayMs: 350)
+    }
+
+    private func clearVeilState() {
+        veilDismissTask?.cancel()
+        veilDismissTask = nil
+        activeVeilStrip = nil
+        activeVeilCoverRange = nil
+        veilController.hide()
+    }
+
+    private func beginVeiledHideIfPossible() -> Bool {
+        guard PermissionManager.current.screenRecording,
+              let screen = toggleItem?.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first,
+              let boundary = toggleBoundaryTopLeft() else {
+            return false
+        }
+        let metrics = menuBarMetrics(for: screen)
+        let candidateStrip: MenuBarVeilController.CapturedStrip? = {
+            if let active = activeVeilStrip,
+               active.displayID == metrics.displayID,
+               active.isDarkAppearance == metrics.isDark {
+                return active
+            }
+            if let cached = veilController.cachedEmptyStrip,
+               cached.displayID == metrics.displayID,
+               cached.isDarkAppearance == metrics.isDark {
+                return cached
+            }
+            return nil
+        }()
+        guard let strip = candidateStrip else { return false }
+
+        let coverMinX = max(strip.topLeftFrame.minX, stripCaptureMinX(for: screen, metrics: metrics, extraMargin: 6))
+        let coverMaxX = min(strip.topLeftFrame.maxX, boundary.minX)
+        guard coverMaxX - coverMinX >= 8 else { return false }
+
+        veilController.showFull(
+            coverMinX: coverMinX,
+            coverMaxX: coverMaxX,
+            using: strip,
+            ignoresMouseEvents: true,
+            onClick: nil
+        )
+        activeVeilStrip = strip
+        activeVeilCoverRange = coverMinX...coverMaxX
+        return true
+    }
+
+    private func scheduleVeilDismissAfterSpacersSettle() {
+        veilDismissTask?.cancel()
+        veilDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(280))
+            guard let self, !Task.isCancelled else { return }
+
+            for _ in 0..<10 {
+                guard !Task.isCancelled, self.isHidden else { break }
+                if let spacerFrame = self.spacerItem?.button?.window?.frame,
+                   let toggleFrame = self.toggleItem?.button?.window?.frame,
+                   spacerFrame.width > 1, spacerFrame.minY >= 0,
+                   toggleFrame.width > 1, toggleFrame.minX - spacerFrame.maxX <= 10,
+                   let screen = self.toggleItem?.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first {
+                    let screenTopLeft = MenuBarItemService.appKitToTopLeft(screen.frame)
+                    if !self.itemService.hasVisibleStatusItemLeftOf(spacerLeftX: spacerFrame.minX, screenBounds: screenTopLeft) {
+                        try? await Task.sleep(for: .milliseconds(80))
+                        break
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+
+            guard !Task.isCancelled else { return }
+            self.veilController.hide()
+            self.activeVeilStrip = nil
+            self.activeVeilCoverRange = nil
+            self.scheduleEmptyStripCache(delayMs: 250)
+        }
+    }
+
+    private func scheduleEmptyStripCache(delayMs: Int = 550) {
+        emptyStripCacheTask?.cancel()
+        guard isHidden, PermissionManager.current.screenRecording else { return }
+        emptyStripCacheTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard let self,
+                  !Task.isCancelled,
+                  self.isHidden,
+                  !self.isCapturing,
+                  !self.veilController.isActive,
+                  !self.panelController.isVisible,
+                  PermissionManager.current.screenRecording,
+                  let screen = self.toggleItem?.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first,
+                  let boundary = self.toggleBoundaryTopLeft() else {
+                return
+            }
+            let metrics = self.menuBarMetrics(for: screen)
+            let leftX = self.stripCaptureMinX(for: screen, metrics: metrics, extraMargin: 6)
+            let rightX = boundary.minX
+            guard rightX - leftX >= 8 else { return }
+            _ = await self.veilController.captureEmptyStrip(
+                on: screen,
+                leftX: leftX,
+                rightX: rightX,
+                menuBarHeight: metrics.menuBarHeight
+            )
+        }
+    }
+
     func resetStatusItemPositions() {
         panelController.close()
         stopAutoHideTimer()
@@ -472,6 +862,10 @@ final class MenuBarManager: NSObject {
         hideTask = nil
         resyncSpacerTask?.cancel()
         resyncSpacerTask = nil
+        emptyStripCacheTask?.cancel()
+        emptyStripCacheTask = nil
+        clearVeilState()
+        veilController.invalidateCache()
 
         removeStatusItems()
         let defaults = UserDefaults.standard
@@ -957,6 +1351,8 @@ final class MenuBarManager: NSObject {
         if abs(defaults.double(forKey: Constants.togglePositionDefaultsKey) - current) > 0.05 {
             rememberTogglePreferredPosition(current)
         }
+        clearVeilState()
+        veilController.invalidateCache()
 
         resyncSpacerTask?.cancel()
         resyncSpacerTask = Task { [weak self] in
@@ -1118,6 +1514,9 @@ final class MenuBarManager: NSObject {
         _ rhs: TuckedMenuBarItem,
         allowDistinctNonOverlapping: Bool
     ) -> Bool {
+        if lhs.isNowPlaying && rhs.isNowPlaying {
+            return true
+        }
         if let left = lhs.axElement, let right = rhs.axElement, CFEqual(left, right) {
             return true
         }
@@ -1232,7 +1631,9 @@ final class MenuBarManager: NSObject {
     private func openSettings() {
         panelController.close()
         ensureToggleVisible()
-        onOpenSettings?()
+        DispatchQueue.main.async { [weak self] in
+            self?.onOpenSettings?()
+        }
     }
 
     private func handleHotKeyTriggered() {
@@ -1249,6 +1650,8 @@ final class MenuBarManager: NSObject {
 
         if !isHidden {
             scheduleAutoHideIfNeeded()
+        } else {
+            scheduleEmptyStripCache(delayMs: 550)
         }
         NotificationCenter.default.post(name: .tuckStateDidChange, object: nil)
     }
@@ -1273,15 +1676,22 @@ final class MenuBarManager: NSObject {
         guard !isHidden, preferences.autoHideEnabled else { return }
 
         let holdingCommand = NSEvent.modifierFlags.contains(.command)
+        let screen = toggleItem?.button?.window?.screen ?? NSScreen.main ?? NSScreen.screens.first
         let mouseInMenuBar: Bool = {
             let loc = NSEvent.mouseLocation
-            if let screen = toggleItem?.button?.window?.screen ?? NSScreen.main {
+            if let screen {
                 return loc.y >= screen.frame.maxY - 44
             }
             return false
         }()
+        let menuBarHeight = screen.map { menuBarMetrics(for: $0).menuBarHeight } ?? 30
+        let menuOrPopoverOpen = itemService.hasOpenMenuOrPopover(
+            excludingPID: ProcessInfo.processInfo.processIdentifier,
+            isolatedItemPID: nil,
+            menuBarHeight: menuBarHeight
+        )
 
-        if holdingCommand || mouseInMenuBar || panelController.isVisible {
+        if holdingCommand || mouseInMenuBar || panelController.isVisible || menuOrPopoverOpen {
             autoHideTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
                 Task { @MainActor in
                     self?.attemptAutoHide()
@@ -1290,7 +1700,7 @@ final class MenuBarManager: NSObject {
             return
         }
 
-        hideIcons()
+        hideIcons(refreshBeforeHide: true)
     }
 
     // MARK: - Layout

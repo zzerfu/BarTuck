@@ -114,7 +114,7 @@ final class FormDetailViewController: NSViewController {
                 }
             }
             let primaryButton = ActionButton(
-                title: manager.isHidden ? "展开图标" : "立即收纳",
+                title: manager.isExpanded ? "收纳图标" : "展开图标",
                 style: .secondary
             ) { [weak self] in
                 self?.handlePrimaryAction()
@@ -155,6 +155,10 @@ final class FormDetailViewController: NSViewController {
             }
             if let appIcon = item.appIcon {
                 return MenuBarSchematicView.Thumbnail(image: appIcon, isCaptured: false)
+            }
+            if item.isNowPlaying,
+               let symbol = UITheme.Symbol.tinted("play.circle", pointSize: 16, weight: .regular, color: UITheme.Color.textPrimary) {
+                return MenuBarSchematicView.Thumbnail(image: symbol, isCaptured: false)
             }
             return nil
         }
@@ -338,8 +342,8 @@ final class FormDetailViewController: NSViewController {
 
     private func buildAbout() -> [NSView] {
         let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "1.0.1"
-        let build = info?["CFBundleVersion"] as? String ?? "2"
+        let version = info?["CFBundleShortVersionString"] as? String ?? "1.0.2"
+        let build = info?["CFBundleVersion"] as? String ?? "3"
 
         let icon = BrandMarkView(size: UITheme.Space.x7)
         NSLayoutConstraint.activate([
@@ -370,7 +374,7 @@ final class FormDetailViewController: NSViewController {
             ]
         )
 
-        let footerLabel = UITheme.label("数据仅在本地处理 · © 2026 BarTuck", font: UITheme.Font.caption, color: UITheme.Color.textMuted)
+        let footerLabel = UITheme.label("Copyright (c) 2026 zzerfu", font: UITheme.Font.caption, color: UITheme.Color.textMuted)
         let footerContainer = NSView()
         footerLabel.pin(
             to: footerContainer,
@@ -383,10 +387,14 @@ final class FormDetailViewController: NSViewController {
     // MARK: - Actions
 
     private func handlePrimaryAction() {
-        if manager.isHidden {
-            manager.togglePrimaryAction()
-        } else {
+        if !manager.isHidden {
             manager.hideIcons()
+        } else if manager.isFloatingBarVisible {
+            manager.dismissFloatingBar()
+        } else if Date().timeIntervalSince(manager.lastFloatingBarDismissAt) <= 0.35 {
+            return
+        } else {
+            manager.togglePrimaryAction()
         }
     }
 }
@@ -426,7 +434,11 @@ private final class TuckedItemRowView: NSView, HoverTrackable {
             iconView.imageScaling = .scaleProportionallyDown
             refreshFallbackImageIfNeeded()
         } else {
-            iconView.image = UITheme.Symbol.image("app", pointSize: 16, weight: .regular)
+            iconView.image = UITheme.Symbol.image(
+                item.isNowPlaying ? "play.circle" : "menubar.rectangle",
+                pointSize: 16,
+                weight: .regular
+            )
             iconView.contentTintColor = UITheme.Color.textPrimary
         }
         iconView.setContentHuggingPriority(.required, for: .horizontal)

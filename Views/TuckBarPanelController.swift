@@ -23,6 +23,7 @@ final class TuckBarPanelController: NSObject {
     /// Set when the panel was dismissed by clicking the toggle itself, so the status item's
     /// action that follows the same click does not immediately reopen it.
     private(set) var lastAnchorDismissAt: Date = .distantPast
+    private(set) var lastDismissAt: Date = .distantPast
     private var localMonitor: Any?
     private var globalMonitor: Any?
 
@@ -116,6 +117,7 @@ final class TuckBarPanelController: NSObject {
         removeMonitors()
         anchorCatcher.orderOut(nil)
         if wasOpen {
+            lastDismissAt = Date()
             // Drop alpha first: when the click that dismisses us is a status-item mouseDown,
             // AppKit is inside its menu-bar tracking loop and defers the actual orderOut, which
             // is what made the close feel one beat late. Alpha hides the panel instantly.
@@ -356,7 +358,11 @@ private final class TuckItemTile: NSView {
                 imageView.heightAnchor.constraint(equalToConstant: UITheme.Space.x3)
             ])
         } else {
-            imageView.image = UITheme.Symbol.image("app", pointSize: 16, weight: .regular)
+            imageView.image = UITheme.Symbol.image(
+                item.isNowPlaying ? "play.circle" : "app",
+                pointSize: 16,
+                weight: .regular
+            )
             imageView.contentTintColor = UITheme.Color.textPrimary
             imageView.imageScaling = .scaleProportionallyDown
             imageView.translatesAutoresizingMaskIntoConstraints = false

@@ -128,7 +128,7 @@ final class MainContentViewController: NSViewController {
                 guard let self else { return }
                 self.sidebar.updateStatus(
                     tuckedCount: self.manager.lastCapturedItems.count,
-                    isTucked: self.manager.isHidden
+                    isTucked: !self.manager.isExpanded
                 )
                 if self.activeTab == .overview {
                     self.detail.show(tab: .overview, preserveScroll: true)
@@ -199,7 +199,7 @@ final class MainContentViewController: NSViewController {
     }
 
     private func reloadAll(preserveScroll: Bool) {
-        sidebar.updateStatus(tuckedCount: manager.lastCapturedItems.count, isTucked: manager.isHidden)
+        sidebar.updateStatus(tuckedCount: manager.lastCapturedItems.count, isTucked: !manager.isExpanded)
         detail.show(tab: activeTab, preserveScroll: preserveScroll)
     }
 

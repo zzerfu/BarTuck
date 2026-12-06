@@ -69,6 +69,13 @@ struct TuckedMenuBarItem: Identifiable {
     var previewImage: NSImage? {
         appIcon ?? capturedImage
     }
+
+    var isNowPlaying: Bool {
+        id.contains("com.apple.menuextra.now-playing")
+            || title == "播放中"
+            || title == "正在播放"
+            || title.caseInsensitiveCompare("Now Playing") == .orderedSame
+    }
 }
 
 struct PermissionState: Equatable, Sendable {

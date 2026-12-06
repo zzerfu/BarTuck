@@ -88,12 +88,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let tab {
             mainWindowController?.select(tab: tab)
         }
-        NSApp.unhide(nil)
-        mainWindowController?.window?.deminiaturize(nil)
+        guard let window = mainWindowController?.window else { return }
+
+        @MainActor
+        func focusMainWindow(_ target: NSWindow) {
+            NSApp.unhide(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            NSRunningApplication.current.activate(options: [.activateAllWindows])
+            target.makeKeyAndOrderFront(nil)
+            target.makeMain()
+        }
+
+        window.deminiaturize(nil)
         mainWindowController?.showWindow(nil)
-        mainWindowController?.window?.makeKeyAndOrderFront(nil)
-        mainWindowController?.window?.orderFrontRegardless()
-        NSApp.activate(ignoringOtherApps: true)
+        focusMainWindow(window)
+        DispatchQueue.main.async { [weak window] in
+            guard let window, window.isVisible else { return }
+            focusMainWindow(window)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak window] in
+            guard let window, window.isVisible, (!NSApp.isActive || !window.isKeyWindow) else { return }
+            focusMainWindow(window)
+        }
     }
 
     private func buildMainMenu() {
