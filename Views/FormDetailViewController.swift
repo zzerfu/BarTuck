@@ -395,8 +395,8 @@ final class FormDetailViewController: NSViewController {
 
     private func buildAbout() -> [NSView] {
         let info = Bundle.main.infoDictionary
-        let version = info?["CFBundleShortVersionString"] as? String ?? "1.0.2"
-        let build = info?["CFBundleVersion"] as? String ?? "3"
+        let version = info?["CFBundleShortVersionString"] as? String ?? AppVersion.marketing
+        let build = info?["CFBundleVersion"] as? String ?? AppVersion.build
 
         let icon = BrandMarkView(size: UITheme.Space.x7)
         NSLayoutConstraint.activate([
