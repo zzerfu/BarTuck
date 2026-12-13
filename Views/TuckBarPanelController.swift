@@ -2,26 +2,19 @@ import AppKit
 
 @MainActor
 final class TuckBarPanelController: NSObject {
-    var onActivateItem: ((TuckedMenuBarItem, Bool) -> Void)?
+    var onActivateItem: ((MenuBarAppEntry, Bool) -> Void)?
+    var onOpenOverview: (() -> Void)?
     var onOpenSettings: (() -> Void)?
     var onRequestAccessibility: (() -> Void)?
-
-    /// Logical presentation state. NSWindow.isVisible can lag behind orderFront/orderOut while
-    /// AppKit is inside menu-bar tracking, which made a quick second click look like an open.
-    private(set) var isOpen = false
-    var isVisible: Bool { isOpen }
-    /// Called when the panel hides itself (outside click, Esc); the owner cancels pending work.
     var onDismiss: (() -> Void)?
 
+    private(set) var isOpen = false
+    var isVisible: Bool { isOpen }
+
     private let panel: NSPanel
-    /// Transparent click catcher over the toggle. While a panel is open AppKit can swallow the
-    /// next status-item click inside its menu-bar tracking loop; catching it in our own window
-    /// makes the second click arrive synchronously and close immediately.
     private let anchorCatcher: NSPanel
     private weak var anchorWindow: NSWindow?
     private var anchorHitRect: NSRect = .zero
-    /// Set when the panel was dismissed by clicking the toggle itself, so the status item's
-    /// action that follows the same click does not immediately reopen it.
     private(set) var lastAnchorDismissAt: Date = .distantPast
     private(set) var lastDismissAt: Date = .distantPast
     private var localMonitor: Any?
@@ -34,16 +27,12 @@ final class TuckBarPanelController: NSObject {
             backing: .buffered,
             defer: true
         )
-        // A pop-up-menu level window makes AppKit treat the menu bar as covered, so clicks on
-        // our own status item stop arriving while the panel is open. Stay just above the bar.
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue - 1)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
         panel.becomesKeyOnlyIfNeeded = true
-        // .transient would let AppKit order the panel out on any app switch without telling us,
-        // which leaves a stale "visible" state and makes the toggle feel one click late.
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         self.panel = panel
 
@@ -71,7 +60,8 @@ final class TuckBarPanelController: NSObject {
         relativeTo anchorRect: NSRect,
         anchorWindow: NSWindow?,
         on screen: NSScreen?,
-        items: [TuckedMenuBarItem],
+        items: [MenuBarAppEntry],
+        hasConfiguredHiddenApps: Bool,
         permissions: PermissionState
     ) {
         self.anchorWindow = anchorWindow
@@ -79,17 +69,22 @@ final class TuckBarPanelController: NSObject {
         self.anchorHitRect = windowFrame.union(anchorRect).insetBy(dx: -4, dy: -4)
 
         let targetScreen = screen ?? NSScreen.main ?? NSScreen.screens.first
-        let availableWidth = (targetScreen?.visibleFrame.width ?? 1440) - UITheme.Space.x4
-        let maxRowWidth = min(560, max(240, floor(availableWidth / UITheme.Space.x1) * UITheme.Space.x1))
+        let availableWidth = max(UITheme.Space.x8, (targetScreen?.visibleFrame.width ?? 1440) - UITheme.Space.x6)
+        let maxRowWidth = floor(availableWidth / UITheme.Space.x1) * UITheme.Space.x1
 
-        let root = buildContentView(items: items, permissions: permissions, maxRowWidth: maxRowWidth)
+        let (root, measuredView) = buildContentView(
+            items: items,
+            hasConfiguredHiddenApps: hasConfiguredHiddenApps,
+            permissions: permissions,
+            maxRowWidth: maxRowWidth
+        )
         panel.contentView = root
-        root.layoutSubtreeIfNeeded()
-        let contentSize = root.fittingSize
+        measuredView.layoutSubtreeIfNeeded()
+        let contentSize = measuredView.fittingSize
         panel.setContentSize(contentSize)
 
         var originX = round(anchorRect.midX - contentSize.width / 2)
-        var originY = round(anchorRect.minY - UITheme.Space.x1 - contentSize.height)
+        var originY = round(anchorRect.minY - contentSize.height - UITheme.Space.x1)
 
         if let visible = targetScreen?.visibleFrame {
             let safeRect = visible.insetBy(dx: UITheme.Space.x1, dy: UITheme.Space.x1)
@@ -99,28 +94,20 @@ final class TuckBarPanelController: NSObject {
 
         panel.setFrameOrigin(NSPoint(x: originX, y: originY))
         isOpen = true
-        // Do NOT activate the app: a non-activating panel that is ordered front right before an
-        // app activation gets ordered out again by AppKit without an orderOut/close, which made
-        // the toggle look one click late.
         panel.orderFrontRegardless()
         anchorCatcher.setFrameOrigin(anchorRect.origin)
         anchorCatcher.setContentSize(anchorRect.size)
         anchorCatcher.orderFrontRegardless()
-        MenuBarItemService.debugDump("panel-show", ["\(Date().timeIntervalSince1970) frame=\(panel.frame) catcher=\(anchorCatcher.frame)"])
         installMonitors()
     }
 
     func close() {
         let wasOpen = isOpen
         isOpen = false
-        MenuBarItemService.debugDump("panel-close", ["\(Date().timeIntervalSince1970) wasOpen=\(wasOpen) windowVisible=\(panel.isVisible) mouse=\(NSEvent.mouseLocation)"])
         removeMonitors()
         anchorCatcher.orderOut(nil)
         if wasOpen {
             lastDismissAt = Date()
-            // Drop alpha first: when the click that dismisses us is a status-item mouseDown,
-            // AppKit is inside its menu-bar tracking loop and defers the actual orderOut, which
-            // is what made the close feel one beat late. Alpha hides the panel instantly.
             panel.alphaValue = 0
             panel.orderOut(nil)
             panel.alphaValue = 1
@@ -133,16 +120,13 @@ final class TuckBarPanelController: NSObject {
     }
 
     private func buildContentView(
-        items: [TuckedMenuBarItem],
+        items: [MenuBarAppEntry],
+        hasConfiguredHiddenApps: Bool,
         permissions: PermissionState,
         maxRowWidth: CGFloat
-    ) -> NSView {
-        let surface = SurfaceView(
-            fillColor: UITheme.Color.popoverBackground,
-            borderColor: UITheme.Color.borderStrong,
-            borderWidth: 1,
-            cornerRadius: UITheme.Space.x1
-        )
+    ) -> (root: NSView, measuredView: NSView) {
+        let contentContainer = NSView()
+        contentContainer.translatesAutoresizingMaskIntoConstraints = false
 
         if !permissions.accessibility {
             let lockIcon = NSImageView()
@@ -164,7 +148,7 @@ final class TuckBarPanelController: NSObject {
             )
             row.setCustomSpacing(UITheme.Space.x2, after: label)
             row.pin(
-                to: surface,
+                to: contentContainer,
                 insets: NSEdgeInsets(
                     top: UITheme.Space.x1,
                     left: UITheme.Space.x2,
@@ -172,8 +156,8 @@ final class TuckBarPanelController: NSObject {
                     right: UITheme.Space.x2
                 )
             )
-            surface.heightAnchor.constraint(equalToConstant: UITheme.Space.x6).isActive = true
-            return surface
+            contentContainer.heightAnchor.constraint(equalToConstant: UITheme.Space.x6).isActive = true
+            return (wrapInSystemGlass(contentContainer), contentContainer)
         }
 
         if items.isEmpty {
@@ -182,17 +166,27 @@ final class TuckBarPanelController: NSObject {
             barIcon.contentTintColor = UITheme.Color.textSecondary
             barIcon.imageScaling = .scaleProportionallyDown
 
-            let label = UITheme.label("按住 ⌘ 将图标拖至箭头左侧", font: UITheme.Font.body, color: UITheme.Color.textSecondary)
+            let message = hasConfiguredHiddenApps ? "已隐藏的应用当前未运行" : "尚未选择要隐藏的图标"
+            let label = UITheme.label(message, font: UITheme.Font.body, color: UITheme.Color.textSecondary)
+
+            var views: [NSView] = [barIcon, label]
+            if !hasConfiguredHiddenApps {
+                let openButton = ActionButton(title: "去选择", style: .secondary, compact: true) { [weak self] in
+                    self?.close()
+                    self?.onOpenOverview?()
+                }
+                views.append(openButton)
+            }
 
             let row = UITheme.stack(
-                [barIcon, label],
+                views,
                 orientation: .horizontal,
                 spacing: UITheme.Space.x1,
                 alignment: .centerY
             )
             row.setCustomSpacing(UITheme.Space.x2, after: label)
             row.pin(
-                to: surface,
+                to: contentContainer,
                 insets: NSEdgeInsets(
                     top: UITheme.Space.x1,
                     left: UITheme.Space.x2,
@@ -200,40 +194,35 @@ final class TuckBarPanelController: NSObject {
                     right: UITheme.Space.x2
                 )
             )
-            surface.heightAnchor.constraint(equalToConstant: UITheme.Space.x6).isActive = true
-            return surface
+            contentContainer.heightAnchor.constraint(equalToConstant: UITheme.Space.x6).isActive = true
+            return (wrapInSystemGlass(contentContainer), contentContainer)
         }
 
-        // Grid of real tucked items (up to 8 per row or maxRowWidth, 8pt spacing)
-        let columnsPerRow = 8
-        let tiles = items.map { item in
-            TuckItemTile(item: item) { [weak self] rightClick in
+        let tiles = items.map { entry in
+            TuckItemTile(entry: entry) { [weak self] rightClick in
                 self?.close()
-                self?.onActivateItem?(item, rightClick)
+                self?.onActivateItem?(entry, rightClick)
             }
         }
-        var gridRows: [NSView] = []
-        var currentRow: [TuckItemTile] = []
-        var currentRowWidth: CGFloat = 0
-        for tile in tiles {
-            let exceedsCount = currentRow.count >= columnsPerRow
-            let exceedsWidth = !currentRow.isEmpty && (currentRowWidth + UITheme.Space.x1 + tile.tileWidth > maxRowWidth)
-            if exceedsCount || exceedsWidth {
-                gridRows.append(UITheme.stack(currentRow, orientation: .horizontal, spacing: UITheme.Space.x1, alignment: .centerY))
-                currentRow = [tile]
-                currentRowWidth = tile.tileWidth
-            } else {
-                currentRowWidth += (currentRow.isEmpty ? 0 : UITheme.Space.x1) + tile.tileWidth
-                currentRow.append(tile)
-            }
-        }
-        if !currentRow.isEmpty {
-            gridRows.append(UITheme.stack(currentRow, orientation: .horizontal, spacing: UITheme.Space.x1, alignment: .centerY))
-        }
+        let itemsRow = UITheme.stack(tiles, orientation: .horizontal, spacing: UITheme.Space.x1, alignment: .centerY)
+        itemsRow.translatesAutoresizingMaskIntoConstraints = false
+        let contentWidth = tiles.reduce(0) { $0 + $1.tileWidth } + CGFloat(max(0, tiles.count - 1)) * UITheme.Space.x1
 
-        let itemsColumn = UITheme.stack(gridRows, orientation: .vertical, spacing: UITheme.Space.x1, alignment: .leading)
-        itemsColumn.pin(
-            to: surface,
+        let scrollView = NSScrollView()
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = false
+        scrollView.hasHorizontalScroller = contentWidth > maxRowWidth
+        scrollView.autohidesScrollers = true
+        scrollView.horizontalLineScroll = UITheme.Space.x4
+        scrollView.documentView = itemsRow
+        NSLayoutConstraint.activate([
+            itemsRow.heightAnchor.constraint(equalTo: scrollView.contentView.heightAnchor),
+            itemsRow.widthAnchor.constraint(equalToConstant: contentWidth)
+        ])
+
+        let rowWidth = min(contentWidth, maxRowWidth)
+        scrollView.pin(
+            to: contentContainer,
             insets: NSEdgeInsets(
                 top: UITheme.Space.x1,
                 left: UITheme.Space.x1,
@@ -241,7 +230,36 @@ final class TuckBarPanelController: NSObject {
                 right: UITheme.Space.x1
             )
         )
-        return surface
+        scrollView.widthAnchor.constraint(equalToConstant: rowWidth).isActive = true
+        contentContainer.heightAnchor.constraint(equalToConstant: UITheme.Space.x6).isActive = true
+        return (wrapInSystemGlass(contentContainer), contentContainer)
+    }
+
+    private func wrapInSystemGlass(_ content: NSView) -> NSView {
+        // Outer corner radius 16pt is concentric with inner 8pt tile radius + 8pt padding.
+        let cornerRadius = UITheme.Space.x2
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.style = .regular
+            glass.cornerRadius = cornerRadius
+            if #available(macOS 27.0, *) {
+                glass.effectIsInteractive = true
+            }
+            content.translatesAutoresizingMaskIntoConstraints = true
+            content.autoresizingMask = [.width, .height]
+            glass.contentView = content
+            return glass
+        }
+
+        let visualEffect = NSVisualEffectView()
+        visualEffect.material = .popover
+        visualEffect.blendingMode = .behindWindow
+        visualEffect.state = .active
+        visualEffect.wantsLayer = true
+        visualEffect.layer?.cornerRadius = cornerRadius
+        visualEffect.layer?.masksToBounds = true
+        content.pin(to: visualEffect)
+        return visualEffect
     }
 
     private func installMonitors() {
@@ -255,8 +273,6 @@ final class TuckBarPanelController: NSObject {
                     return
                 }
                 let insideAnchor = self.anchorHitRect.insetBy(dx: -4, dy: -4).contains(mouse)
-                // Clicking the toggle again is the fastest way to dismiss, but while the panel is
-                // on screen the status item no longer receives that click itself, so dismiss here.
                 if insideAnchor { self.lastAnchorDismissAt = Date() }
                 self.close()
             }
@@ -271,11 +287,8 @@ final class TuckBarPanelController: NSObject {
                     let hitRect = self.anchorHitRect.insetBy(dx: -2, dy: -2)
                     let anchorWin = self.anchorWindow
                     let clickedAnchor = hitRect.contains(mouse) || (anchorWin != nil && event.window === anchorWin)
-                    // Record and close before AppKit continues the status-item tracking loop.
                     if clickedAnchor { self.lastAnchorDismissAt = Date() }
                     self.close()
-                    // Swallow clicks on the toggle so the status item's own action cannot reopen
-                    // the panel in the same gesture.
                     if clickedAnchor { return nil }
                 }
                 return event
@@ -312,7 +325,7 @@ final class TuckBarPanelController: NSObject {
 private final class TuckItemTile: NSView {
     let tileWidth: CGFloat
     private let onActivate: (Bool) -> Void
-    private let originalCapturedImage: NSImage?
+    private let originalCapturedIcon: NSImage?
     private var lastAdaptedDark: Bool?
     private let backgroundView = SurfaceView(cornerRadius: UITheme.Space.x1)
     private let imageView = NSImageView()
@@ -320,10 +333,10 @@ private final class TuckItemTile: NSView {
     private var isHovered = false
     private var isPressed = false
 
-    init(item: TuckedMenuBarItem, onActivate: @escaping (Bool) -> Void) {
+    init(entry: MenuBarAppEntry, onActivate: @escaping (Bool) -> Void) {
         self.onActivate = onActivate
-        self.originalCapturedImage = item.capturedImage
-        if let captured = item.capturedImage {
+        self.originalCapturedIcon = entry.capturedIcon
+        if let captured = entry.capturedIcon {
             let needed = ceil((captured.size.width + UITheme.Space.x2) / UITheme.Space.x1) * UITheme.Space.x1
             self.tileWidth = min(128, max(UITheme.Space.x4, needed))
         } else {
@@ -335,7 +348,7 @@ private final class TuckItemTile: NSView {
 
         backgroundView.pin(to: self)
 
-        if item.capturedImage != nil {
+        if entry.capturedIcon != nil {
             imageView.imageScaling = .scaleProportionallyDown
             imageView.translatesAutoresizingMaskIntoConstraints = false
             backgroundView.addSubview(imageView)
@@ -345,9 +358,10 @@ private final class TuckItemTile: NSView {
                 imageView.widthAnchor.constraint(lessThanOrEqualToConstant: tileWidth - UITheme.Space.x1),
                 imageView.heightAnchor.constraint(lessThanOrEqualToConstant: UITheme.Space.x3)
             ])
-            refreshCapturedImageIfNeeded()
-        } else if let appIcon = item.appIcon {
-            imageView.image = appIcon
+            refreshCapturedIconIfNeeded()
+        } else {
+            imageView.image = entry.icon
+            imageView.contentTintColor = entry.icon.isTemplate ? UITheme.Color.textPrimary : nil
             imageView.imageScaling = .scaleProportionallyUpOrDown
             imageView.translatesAutoresizingMaskIntoConstraints = false
             backgroundView.addSubview(imageView)
@@ -357,20 +371,6 @@ private final class TuckItemTile: NSView {
                 imageView.widthAnchor.constraint(equalToConstant: UITheme.Space.x3),
                 imageView.heightAnchor.constraint(equalToConstant: UITheme.Space.x3)
             ])
-        } else {
-            imageView.image = UITheme.Symbol.image(
-                item.isNowPlaying ? "play.circle" : "app",
-                pointSize: 16,
-                weight: .regular
-            )
-            imageView.contentTintColor = UITheme.Color.textPrimary
-            imageView.imageScaling = .scaleProportionallyDown
-            imageView.translatesAutoresizingMaskIntoConstraints = false
-            backgroundView.addSubview(imageView)
-            NSLayoutConstraint.activate([
-                imageView.centerXAnchor.constraint(equalTo: backgroundView.centerXAnchor),
-                imageView.centerYAnchor.constraint(equalTo: backgroundView.centerYAnchor)
-            ])
         }
 
         NSLayoutConstraint.activate([
@@ -378,10 +378,10 @@ private final class TuckItemTile: NSView {
             heightAnchor.constraint(equalToConstant: UITheme.Space.x4)
         ])
 
-        toolTip = item.title == item.appName ? item.appName : "\(item.appName) · \(item.title)"
+        toolTip = entry.name
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
-        setAccessibilityLabel(toolTip ?? item.appName)
+        setAccessibilityLabel(entry.name)
         updateAppearance()
     }
 
@@ -391,20 +391,20 @@ private final class TuckItemTile: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        refreshCapturedImageIfNeeded()
+        refreshCapturedIconIfNeeded()
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        refreshCapturedImageIfNeeded()
+        refreshCapturedIconIfNeeded()
     }
 
-    private func refreshCapturedImageIfNeeded() {
-        guard let originalCapturedImage else { return }
+    private func refreshCapturedIconIfNeeded() {
+        guard let originalCapturedIcon else { return }
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         guard lastAdaptedDark != isDark else { return }
         lastAdaptedDark = isDark
-        imageView.image = UITheme.adaptCapturedMenuBarIcon(originalCapturedImage, for: effectiveAppearance)
+        imageView.image = UITheme.adaptCapturedMenuBarIcon(originalCapturedIcon, for: effectiveAppearance)
     }
 
     override func updateTrackingAreas() {
@@ -466,9 +466,9 @@ private final class TuckItemTile: NSView {
 
     private func updateAppearance() {
         if isPressed {
-            backgroundView.fillColor = UITheme.Color.surfaceActive
+            backgroundView.fillColor = NSColor.labelColor.withAlphaComponent(0.14)
         } else if isHovered {
-            backgroundView.fillColor = UITheme.Color.surfaceHover
+            backgroundView.fillColor = NSColor.labelColor.withAlphaComponent(0.08)
         } else {
             backgroundView.fillColor = .clear
         }

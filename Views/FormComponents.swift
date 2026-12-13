@@ -5,6 +5,8 @@ import AppKit
 /// Flat Linear-style section: quiet caption header above hairline-separated rows on canvas.
 @MainActor
 final class FormSectionView: NSView {
+    private(set) var trailingLabel: NSTextField?
+
     init(title: String? = nil, trailingText: String? = nil, rows: [NSView]) {
         super.init(frame: .zero)
 
@@ -17,7 +19,9 @@ final class FormSectionView: NSView {
             }
             headerViews.append(UITheme.spacer())
             if let trailingText {
-                headerViews.append(UITheme.label(trailingText, font: UITheme.Font.captionTabular, color: UITheme.Color.textMuted))
+                let label = UITheme.label(trailingText, font: UITheme.Font.captionTabular, color: UITheme.Color.textMuted)
+                trailingLabel = label
+                headerViews.append(label)
             }
             let headerRow = UITheme.stack(headerViews, orientation: .horizontal, spacing: UITheme.Space.x1, alignment: .centerY)
             let headerContainer = NSView()

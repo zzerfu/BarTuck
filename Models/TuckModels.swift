@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import Carbon.HIToolbox
 import Foundation
 
@@ -48,33 +47,27 @@ enum HotKeyPreset: String, CaseIterable, Sendable {
     }
 }
 
-@MainActor
-struct TuckedMenuBarItem: Identifiable {
-    let id: String
-    let pid: pid_t
-    let appName: String
-    let bundleIdentifier: String?
-    let title: String
-    let frame: CGRect
-    let appIcon: NSImage?
-    var capturedImage: NSImage?
-    let axElement: AXUIElement?
-    /// macOS folded this item away behind the overflow chevron or the notch.
-    var isSystemFolded: Bool = false
+/// One menu-bar app tracked by BarTuck for switch-based hide/show control.
+struct MenuBarAppEntry: Identifiable, Equatable {
+    let bundleIdentifier: String
+    let name: String
+    let pid: pid_t?
+    let icon: NSImage
+    var capturedIcon: NSImage?
+    var isHidden: Bool
+    var isRunning: Bool
+    var runsOutsideApplicationsFolder: Bool = false
 
-    var displayImage: NSImage? {
-        capturedImage ?? appIcon
-    }
+    var id: String { bundleIdentifier }
 
-    var previewImage: NSImage? {
-        appIcon ?? capturedImage
-    }
-
-    var isNowPlaying: Bool {
-        id.contains("com.apple.menuextra.now-playing")
-            || title == "播放中"
-            || title == "正在播放"
-            || title.caseInsensitiveCompare("Now Playing") == .orderedSame
+    static func == (lhs: MenuBarAppEntry, rhs: MenuBarAppEntry) -> Bool {
+        lhs.bundleIdentifier == rhs.bundleIdentifier
+            && lhs.name == rhs.name
+            && lhs.pid == rhs.pid
+            && (lhs.capturedIcon != nil) == (rhs.capturedIcon != nil)
+            && lhs.isHidden == rhs.isHidden
+            && lhs.isRunning == rhs.isRunning
+            && lhs.runsOutsideApplicationsFolder == rhs.runsOutsideApplicationsFolder
     }
 }
 
@@ -85,6 +78,8 @@ struct PermissionState: Equatable, Sendable {
 
 extension Notification.Name {
     static let preferencesDidChange = Notification.Name("BarTuckPreferencesDidChange")
+    static let hiddenAppsDidChange = Notification.Name("BarTuckHiddenAppsDidChange")
+    static let menuBarAppsDidChange = Notification.Name("BarTuckMenuBarAppsDidChange")
     static let tuckStateDidChange = Notification.Name("BarTuckStateDidChange")
     static let toggleBarTuck = Notification.Name("BarTuckToggle")
     static let openBarTuckSettings = Notification.Name("BarTuckOpenSettings")

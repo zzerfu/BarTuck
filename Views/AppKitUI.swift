@@ -1289,10 +1289,13 @@ final class MenuBarSchematicView: NSView {
         let isCaptured: Bool
     }
 
-    var displayMode: TuckDisplayMode = .floatingBar {
+    var displayMode: TuckDisplayMode = .inlineExpand {
         didSet { needsDisplay = true }
     }
     var isHiddenState: Bool = true {
+        didSet { needsDisplay = true }
+    }
+    var hiddenCount: Int = 0 {
         didSet { needsDisplay = true }
     }
     var tuckedThumbnails: [Thumbnail] = [] {
@@ -1382,7 +1385,7 @@ final class MenuBarSchematicView: NSView {
             floatPath.stroke()
 
             if tuckedThumbnails.isEmpty {
-                let text = "暂无已收纳图标" as NSString
+                let text = "未选择隐藏图标" as NSString
                 let attrs: [NSAttributedString.Key: Any] = [
                     .font: UITheme.Font.caption,
                     .foregroundColor: UITheme.Color.textMuted
@@ -1431,7 +1434,12 @@ final class MenuBarSchematicView: NSView {
                 }
             }
         } else {
-            let statusText = (isHiddenState ? "已收纳箭头左侧图标" : "已在菜单栏展开全部图标") as NSString
+            let statusText: NSString
+            if isHiddenState {
+                statusText = (hiddenCount > 0 ? "已隐藏 \(hiddenCount) 个图标" : "未选择隐藏图标") as NSString
+            } else {
+                statusText = "已在菜单栏展开全部图标" as NSString
+            }
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: UITheme.Font.caption,
                 .foregroundColor: UITheme.Color.textMuted

@@ -20,23 +20,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak self] notification in
-            guard let self,
-                  let window = notification.object as? NSWindow,
-                  window === self.mainWindowController?.window else { return }
-            DispatchQueue.main.async {
+            let closingWindow = notification.object as? NSWindow
+            Task { @MainActor [weak self, weak closingWindow] in
+                guard let self,
+                      let closingWindow,
+                      closingWindow === self.mainWindowController?.window else { return }
+                await Task.yield()
                 guard let mainWindow = self.mainWindowController?.window, !mainWindow.isVisible else { return }
                 NSApp.setActivationPolicy(.accessory)
             }
         }
 
         let manager = MenuBarManager.shared
+        manager.onOpenOverview = { [weak self] in
+            self?.showMainWindow(tab: .overview)
+        }
         manager.onOpenSettings = { [weak self] in
             self?.showMainWindow(tab: .settings)
         }
         manager.start()
 
         let permissions = PermissionManager.current
-        if !permissions.accessibility || !permissions.screenRecording {
+        if !permissions.accessibility {
             showMainWindow()
         }
     }

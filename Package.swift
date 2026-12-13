@@ -8,10 +8,17 @@ let package = Package(
         .executable(name: "BarTuck", targets: ["BarTuck"])
     ],
     targets: [
+        .target(
+            name: "BarTuckNative",
+            path: "Services/Native",
+            publicHeadersPath: ".",
+            cSettings: [.unsafeFlags(["-fobjc-arc"])]
+        ),
         .executableTarget(
             name: "BarTuck",
+            dependencies: ["BarTuckNative"],
             path: ".",
-            exclude: ["script", "dist", ".codex", "AGENTS.md", "Resources", "_icon-backup-20261205"]
+            exclude: ["script", "dist", ".codex", "AGENTS.md", "Resources", "_icon-backup-20261205", "Services/Native"]
         )
     ]
 )

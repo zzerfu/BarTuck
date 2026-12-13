@@ -126,12 +126,39 @@ final class MainContentViewController: NSViewController {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.sidebar.updateStatus(
-                    tuckedCount: self.manager.lastCapturedItems.count,
-                    isTucked: !self.manager.isExpanded
-                )
+                self.updateSidebarStatus()
+                if self.activeTab == .overview {
+                    self.detail.updateLiveState()
+                }
+            }
+        })
+        observers.append(NotificationCenter.default.addObserver(
+            forName: .hiddenAppsDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.updateSidebarStatus()
+                if self.activeTab == .overview {
+                    self.detail.updateLiveState()
+                } else if self.activeTab == .settings {
+                    self.detail.show(tab: .settings, preserveScroll: true)
+                }
+            }
+        })
+        observers.append(NotificationCenter.default.addObserver(
+            forName: .menuBarAppsDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.updateSidebarStatus()
                 if self.activeTab == .overview {
                     self.detail.show(tab: .overview, preserveScroll: true)
+                } else if self.activeTab == .settings {
+                    self.detail.show(tab: .settings, preserveScroll: true)
                 }
             }
         })
@@ -142,7 +169,7 @@ final class MainContentViewController: NSViewController {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.activeTab == .overview else { return }
-                self.detail.show(tab: .overview, preserveScroll: true)
+                self.detail.updateLiveState()
             }
         })
         observers.append(NotificationCenter.default.addObserver(
@@ -198,8 +225,15 @@ final class MainContentViewController: NSViewController {
         }
     }
 
+    private func updateSidebarStatus() {
+        sidebar.updateStatus(
+            tuckedCount: manager.hiddenRunningApps.count,
+            isTucked: !manager.isExpanded
+        )
+    }
+
     private func reloadAll(preserveScroll: Bool) {
-        sidebar.updateStatus(tuckedCount: manager.lastCapturedItems.count, isTucked: !manager.isExpanded)
+        updateSidebarStatus()
         detail.show(tab: activeTab, preserveScroll: preserveScroll)
     }
 

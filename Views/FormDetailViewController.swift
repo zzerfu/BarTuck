@@ -22,6 +22,12 @@ final class FormDetailViewController: NSViewController {
 
     private var tab: MainContentViewController.Tab = .overview
 
+    // Live references on Overview so flipping a switch updates smoothly without tearing down rows.
+    private weak var primaryHeaderButton: ActionButton?
+    private weak var refreshHeaderButton: IconActionButton?
+    private weak var overviewSchematic: MenuBarSchematicView?
+    private weak var appsCountLabel: NSTextField?
+
     override func loadView() {
         let root = SurfaceView(fillColor: UITheme.Color.canvas)
 
@@ -77,8 +83,20 @@ final class FormDetailViewController: NSViewController {
         reload(preserveScroll: preserveScroll)
     }
 
+    /// Updates counts, schematic, and header button in place without rebuilding toggle rows.
+    func updateLiveState() {
+        guard isViewLoaded, tab == .overview else { return }
+        primaryHeaderButton?.title = manager.isExpanded ? "收纳图标" : "展开图标"
+        if let schematic = overviewSchematic {
+            configureSchematic(schematic)
+        }
+        appsCountLabel?.stringValue = appsCountSummary()
+    }
+
     func reload(preserveScroll: Bool) {
         guard isViewLoaded else { return }
+        overviewSchematic = nil
+        appsCountLabel = nil
         updateHeader()
         let rows: [NSView]
         switch tab {
@@ -94,6 +112,8 @@ final class FormDetailViewController: NSViewController {
 
     private func updateHeader() {
         headerTitleLabel.stringValue = tab.title
+        primaryHeaderButton = nil
+        refreshHeaderButton = nil
         headerTrailingStack.arrangedSubviews.forEach {
             headerTrailingStack.removeArrangedSubview($0)
             $0.removeFromSuperview()
@@ -108,17 +128,17 @@ final class FormDetailViewController: NSViewController {
                 tintColor: UITheme.Color.textSecondary,
                 tooltip: "刷新图标"
             ) { [weak self] in
-                Task { @MainActor in
-                    await self?.manager.refreshCapturedItems()
-                    self?.reload(preserveScroll: true)
-                }
+                self?.triggerRefresh()
             }
+            refreshButton.isEnabled = !manager.isRefreshing
             let primaryButton = ActionButton(
                 title: manager.isExpanded ? "收纳图标" : "展开图标",
                 style: .secondary
             ) { [weak self] in
                 self?.handlePrimaryAction()
             }
+            refreshHeaderButton = refreshButton
+            primaryHeaderButton = primaryButton
             headerTrailingStack.addArrangedSubview(refreshButton)
             headerTrailingStack.addArrangedSubview(primaryButton)
 
@@ -140,28 +160,43 @@ final class FormDetailViewController: NSViewController {
         }
     }
 
+    private func triggerRefresh() {
+        refreshHeaderButton?.isEnabled = false
+        Task { @MainActor [weak self] in
+            await self?.manager.refreshMenuBarApps(captureRealIcons: true, allowTemporaryReveal: true)
+            self?.refreshHeaderButton?.isEnabled = true
+        }
+    }
+
     // MARK: - Overview
+
+    private func configureSchematic(_ schematic: MenuBarSchematicView) {
+        let hiddenRunning = manager.hiddenRunningApps
+        schematic.displayMode = preferences.displayMode
+        schematic.isHiddenState = manager.isHidden
+        schematic.hiddenCount = hiddenRunning.count
+        schematic.tuckedThumbnails = hiddenRunning.prefix(8).map { entry in
+            if let captured = entry.capturedIcon {
+                return MenuBarSchematicView.Thumbnail(image: captured, isCaptured: true)
+            }
+            return MenuBarSchematicView.Thumbnail(image: entry.icon, isCaptured: false)
+        }
+    }
+
+    private func appsCountSummary() -> String {
+        let apps = manager.menuBarApps
+        guard !apps.isEmpty else { return "" }
+        return "\(manager.hiddenAppCount) / \(apps.count)"
+    }
 
     private func buildOverview() -> [NSView] {
         let permissions = PermissionManager.current
-        let items = manager.lastCapturedItems
+        let apps = manager.menuBarApps
 
         let schematic = MenuBarSchematicView()
-        schematic.displayMode = preferences.displayMode
-        schematic.isHiddenState = manager.isHidden
-        schematic.tuckedThumbnails = items.prefix(8).compactMap { item in
-            if let captured = item.capturedImage {
-                return MenuBarSchematicView.Thumbnail(image: captured, isCaptured: true)
-            }
-            if let appIcon = item.appIcon {
-                return MenuBarSchematicView.Thumbnail(image: appIcon, isCaptured: false)
-            }
-            if item.isNowPlaying,
-               let symbol = UITheme.Symbol.tinted("play.circle", pointSize: 16, weight: .regular, color: UITheme.Color.textPrimary) {
-                return MenuBarSchematicView.Thumbnail(image: symbol, isCaptured: false)
-            }
-            return nil
-        }
+        configureSchematic(schematic)
+        overviewSchematic = schematic
+
         let schematicContainer = NSView()
         schematic.pin(to: schematicContainer)
         schematicContainer.heightAnchor.constraint(equalToConstant: 96).isActive = true
@@ -188,23 +223,35 @@ final class FormDetailViewController: NSViewController {
                     }
                 )
             ]
-        } else if items.isEmpty {
+        } else if apps.isEmpty {
             itemRows = [
-                FormRowView(title: "暂无已收纳图标", value: "按住 ⌘ 拖至箭头左侧")
+                FormRowView(
+                    title: "暂未发现菜单栏图标",
+                    control: ActionButton(title: "刷新", style: .secondary, compact: true) { [weak self] in
+                        self?.triggerRefresh()
+                    }
+                )
             ]
         } else {
-            itemRows = items.map { item in
-                TuckedItemRowView(item: item) { [weak self] in
-                    self?.manager.activateTuckedItem(item, rightClick: false)
-                }
+            itemRows = apps.map { entry in
+                MenuBarAppToggleRowView(
+                    entry: entry,
+                    onToggle: { [weak self] isHidden in
+                        self?.manager.setAppHidden(isHidden, bundleIdentifier: entry.bundleIdentifier)
+                    },
+                    onRemove: entry.isRunning ? nil : { [weak self] in
+                        self?.manager.removeKnownApp(bundleIdentifier: entry.bundleIdentifier)
+                    }
+                )
             }
         }
 
         let itemsSection = FormSectionView(
-            title: "已收纳图标",
-            trailingText: items.isEmpty ? nil : "\(items.count)",
+            title: "隐藏图标",
+            trailingText: apps.isEmpty ? nil : appsCountSummary(),
             rows: itemRows
         )
+        appsCountLabel = itemsSection.trailingLabel
 
         return [previewBlock, itemsSection]
     }
@@ -253,7 +300,12 @@ final class FormDetailViewController: NSViewController {
             }
         }
 
-        let resetButton = ActionButton(title: "重置", style: .secondary, compact: true) { [weak self] in
+        let resetHiddenButton = ActionButton(title: "全部显示", style: .secondary, compact: true) { [weak self] in
+            self?.manager.resetAllHiddenApps()
+        }
+        resetHiddenButton.isEnabled = manager.hiddenAppCount > 0
+
+        let resetPositionButton = ActionButton(title: "重置", style: .secondary, compact: true) { [weak self] in
             self?.manager.resetStatusItemPositions()
         }
 
@@ -271,7 +323,8 @@ final class FormDetailViewController: NSViewController {
             rows: [
                 FormRowView(title: "收纳时隐藏箭头", control: hideAllSwitch),
                 FormRowView(title: "全局快捷键", control: hotKeyControl),
-                FormRowView(title: "重置状态栏位置", control: resetButton)
+                FormRowView(title: "恢复所有隐藏图标", control: resetHiddenButton),
+                FormRowView(title: "重置状态栏位置", control: resetPositionButton)
             ]
         )
 
@@ -399,65 +452,69 @@ final class FormDetailViewController: NSViewController {
     }
 }
 
-// MARK: - Tucked item row
+// MARK: - Menu bar app toggle row
 
 @MainActor
-private final class TuckedItemRowView: NSView, HoverTrackable {
-    private let onActivate: () -> Void
+private final class MenuBarAppToggleRowView: NSView, HoverTrackable {
     private let background = SurfaceView(cornerRadius: UITheme.Space.x1)
-    private let iconView = NSImageView()
-    private let capturedFallbackImage: NSImage?
-    private var lastAdaptedDark: Bool?
-    private let launchButton: IconActionButton
+    private let removeButton: IconActionButton?
     private var trackingArea: NSTrackingArea?
     private var isHovered = false
 
-    init(item: TuckedMenuBarItem, onActivate: @escaping () -> Void) {
-        self.onActivate = onActivate
-        self.capturedFallbackImage = item.appIcon == nil ? item.capturedImage : nil
-        self.launchButton = IconActionButton(
-            symbolName: "arrow.up.right",
-            size: UITheme.Space.x3,
-            pointSize: 12,
-            tintColor: UITheme.Color.textSecondary,
-            tooltip: "触发图标",
-            onClick: onActivate
-        )
+    init(
+        entry: MenuBarAppEntry,
+        onToggle: @escaping (Bool) -> Void,
+        onRemove: (() -> Void)?
+    ) {
+        if let onRemove {
+            self.removeButton = IconActionButton(
+                symbolName: "xmark",
+                size: UITheme.Space.x3,
+                pointSize: 11,
+                tintColor: UITheme.Color.textMuted,
+                tooltip: "移除",
+                onClick: onRemove
+            )
+        } else {
+            self.removeButton = nil
+        }
         super.init(frame: .zero)
 
         background.pin(to: self)
 
-        if let appIcon = item.appIcon {
-            iconView.image = appIcon
-            iconView.imageScaling = .scaleProportionallyUpOrDown
-        } else if capturedFallbackImage != nil {
-            iconView.imageScaling = .scaleProportionallyDown
-            refreshFallbackImageIfNeeded()
-        } else {
-            iconView.image = UITheme.Symbol.image(
-                item.isNowPlaying ? "play.circle" : "menubar.rectangle",
-                pointSize: 16,
-                weight: .regular
-            )
-            iconView.contentTintColor = UITheme.Color.textPrimary
-        }
+        let iconView = NSImageView()
+        iconView.image = entry.icon
+        iconView.contentTintColor = entry.icon.isTemplate ? UITheme.Color.textSecondary : nil
+        iconView.imageScaling = .scaleProportionallyUpOrDown
+        iconView.alphaValue = entry.isRunning ? 1.0 : 0.45
         iconView.setContentHuggingPriority(.required, for: .horizontal)
         NSLayoutConstraint.activate([
             iconView.widthAnchor.constraint(equalToConstant: UITheme.Space.x3),
             iconView.heightAnchor.constraint(equalToConstant: UITheme.Space.x3)
         ])
 
-        let nameLabel = UITheme.label(item.appName, font: UITheme.Font.bodyMedium, color: UITheme.Color.textPrimary)
+        let nameLabel = UITheme.label(
+            entry.name,
+            font: UITheme.Font.bodyMedium,
+            color: entry.isRunning ? UITheme.Color.textPrimary : UITheme.Color.textMuted
+        )
         nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         var arranged: [NSView] = [iconView, nameLabel]
-        if item.title != item.appName {
-            let detailLabel = UITheme.label(item.title, font: UITheme.Font.caption, color: UITheme.Color.textMuted)
-            detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            arranged.append(detailLabel)
+        if !entry.isRunning {
+            let stateLabel = UITheme.label("未运行", font: UITheme.Font.caption, color: UITheme.Color.textMuted)
+            stateLabel.setContentHuggingPriority(.required, for: .horizontal)
+            arranged.append(stateLabel)
         }
         arranged.append(UITheme.spacer())
-        arranged.append(launchButton)
+
+        if let removeButton {
+            removeButton.alphaValue = 0.0
+            arranged.append(removeButton)
+        }
+
+        let toggleSwitch = LinearToggleSwitch(isOn: entry.isHidden, onChange: onToggle)
+        arranged.append(toggleSwitch)
 
         let row = UITheme.stack(arranged, orientation: .horizontal, spacing: UITheme.Space.x2, alignment: .centerY)
         row.pin(
@@ -465,36 +522,18 @@ private final class TuckedItemRowView: NSView, HoverTrackable {
             insets: NSEdgeInsets(top: 0, left: UITheme.Space.x1, bottom: 0, right: UITheme.Space.x1)
         )
         heightAnchor.constraint(equalToConstant: UITheme.Space.x6).isActive = true
-        launchButton.alphaValue = 0.0
+        toolTip = entry.bundleIdentifier
     }
 
     required init?(coder: NSCoder) { fatalError() }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        refreshFallbackImageIfNeeded()
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        refreshFallbackImageIfNeeded()
-    }
-
-    private func refreshFallbackImageIfNeeded() {
-        guard let capturedFallbackImage else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        guard lastAdaptedDark != isDark else { return }
-        lastAdaptedDark = isDark
-        iconView.image = UITheme.adaptCapturedMenuBarIcon(capturedFallbackImage, for: effectiveAppearance)
-    }
 
     func setHovered(_ hovered: Bool) {
         guard isHovered != hovered else { return }
         isHovered = hovered
         background.fillColor = hovered ? UITheme.Color.rowHover : .clear
-        launchButton.alphaValue = hovered ? 1.0 : 0.0
+        removeButton?.alphaValue = hovered ? 1.0 : 0.0
         if !hovered {
-            launchButton.setHovered(false)
+            removeButton?.setHovered(false)
         }
     }
 
@@ -505,7 +544,12 @@ private final class TuckedItemRowView: NSView, HoverTrackable {
             self.trackingArea = nil
         }
         if enclosingScrollView is VerticalListScrollView { return }
-        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
         addTrackingArea(area)
         trackingArea = area
     }
@@ -524,12 +568,5 @@ private final class TuckedItemRowView: NSView, HoverTrackable {
             return
         }
         setHovered(false)
-    }
-
-    override func mouseDown(with event: NSEvent) {}
-
-    override func mouseUp(with event: NSEvent) {
-        let point = convert(event.locationInWindow, from: nil)
-        if bounds.contains(point) { onActivate() }
     }
 }
