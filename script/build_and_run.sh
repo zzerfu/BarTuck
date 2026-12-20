@@ -9,9 +9,20 @@ MIN_SYSTEM_VERSION="14.0"
 SCREEN_CAPTURE_USAGE="BarTuck 需要屏幕录制权限以捕获已收纳的状态栏图标并在浮窗栏中显示。"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VERSION_FILE="$ROOT_DIR/App/AppVersion.swift"
+BUMP_BUILD="${BUMP_BUILD:-1}"
+# 每次编译默认将构建号 +1；显式传入 BUILD_NUMBER 或 BUMP_BUILD=0 时跳过。
+if [ -z "${BUILD_NUMBER:-}" ] && [ "$BUMP_BUILD" != "0" ]; then
+  CURRENT_BUILD="$(sed -n 's/.*static let build = "\([0-9][0-9]*\)".*/\1/p' "$VERSION_FILE" | head -1)"
+  if [ -n "$CURRENT_BUILD" ]; then
+    NEXT_BUILD=$((CURRENT_BUILD + 1))
+    sed -i '' "s/static let build = \"$CURRENT_BUILD\"/static let build = \"$NEXT_BUILD\"/" "$VERSION_FILE"
+    printf '==> 构建号自增：%s -> %s\n' "$CURRENT_BUILD" "$NEXT_BUILD"
+  fi
+fi
 # 版本号唯一来源：App/AppVersion.swift。
-APP_VERSION="${APP_VERSION:-$(sed -n 's/.*static let marketing = "\([^"]*\)".*/\1/p' "$ROOT_DIR/App/AppVersion.swift" | head -1)}"
-BUILD_NUMBER="${BUILD_NUMBER:-$(sed -n 's/.*static let build = "\([^"]*\)".*/\1/p' "$ROOT_DIR/App/AppVersion.swift" | head -1)}"
+APP_VERSION="${APP_VERSION:-$(sed -n 's/.*static let marketing = "\([^"]*\)".*/\1/p' "$VERSION_FILE" | head -1)}"
+BUILD_NUMBER="${BUILD_NUMBER:-$(sed -n 's/.*static let build = "\([^"]*\)".*/\1/p' "$VERSION_FILE" | head -1)}"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 APP_CONTENTS="$APP_BUNDLE/Contents"
@@ -57,10 +68,29 @@ sed \
 plutil -lint "$INFO_PLIST" >/dev/null
 
 xattr -cr "$APP_BUNDLE"
-codesign --force --sign - \
-  --identifier "$BUNDLE_ID" \
-  --requirements "=designated => identifier \"$BUNDLE_ID\"" \
-  "$APP_BUNDLE"
+SIGN_IDENTITY="${SIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ] && command -v security >/dev/null 2>&1; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -q '"ZzerFu Local Sign"'; then
+    SIGN_IDENTITY="ZzerFu Local Sign"
+  fi
+fi
+
+if [ -n "$SIGN_IDENTITY" ]; then
+  if [[ "$SIGN_IDENTITY" == *"Developer ID Application"* ]]; then
+    codesign --force --options runtime --timestamp \
+      --identifier "$BUNDLE_ID" \
+      --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+  else
+    codesign --force --timestamp=none \
+      --identifier "$BUNDLE_ID" \
+      --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+  fi
+else
+  codesign --force --sign - \
+    --identifier "$BUNDLE_ID" \
+    --requirements "=designated => identifier \"$BUNDLE_ID\"" \
+    "$APP_BUNDLE"
+fi
 codesign --verify --deep --strict "$APP_BUNDLE"
 touch "$APP_BUNDLE"
 

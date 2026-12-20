@@ -19,6 +19,7 @@ final class TuckBarPanelController: NSObject {
     private(set) var lastDismissAt: Date = .distantPast
     private var localMonitor: Any?
     private var globalMonitor: Any?
+    private var spaceObserver: NSObjectProtocol?
 
     override init() {
         let panel = NSPanel(
@@ -50,10 +51,23 @@ final class TuckBarPanelController: NSObject {
         catcher.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         self.anchorCatcher = catcher
         super.init()
+        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isOpen else { return }
+                self.close()
+            }
+        }
     }
 
     isolated deinit {
         removeMonitors()
+        if let spaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver)
+        }
     }
 
     func show(

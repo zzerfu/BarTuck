@@ -62,6 +62,7 @@ final class MenuBarManager: NSObject {
     private var lazyIconCaptureTask: Task<Void, Never>?
     private var pendingAppProbes: [pid_t: Task<Void, Never>] = [:]
     private var lastAppliedAllowedBundles: [String]?
+    private var pendingAllowedBundles: [String]?
     private var outsideApplicationsMap: [String: Bool] = [:]
     private var knownRunningPIDs = Set<pid_t>()
     private var itemGeneration = UserDefaults.standard.integer(forKey: Constants.generationDefaultsKey)
@@ -251,6 +252,7 @@ final class MenuBarManager: NSObject {
         panelController.close()
         nativeHideTask?.cancel()
         nativeHideTask = nil
+        pendingAllowedBundles = nil
         isHidden = false
         applyLayout()
         scheduleAutoHideIfNeeded()
@@ -377,6 +379,8 @@ final class MenuBarManager: NSObject {
 
         if needsTemporaryReveal {
             nativeHideTask?.cancel()
+            nativeHideTask = nil
+            pendingAllowedBundles = nil
             lastAppliedAllowedBundles = nil
             nativeVisibility.show()
             // Allow MenuBarAgent to finish fading icons in and settling their final frames.
@@ -520,6 +524,9 @@ final class MenuBarManager: NSObject {
         for app in NSWorkspace.shared.runningApplications where !app.isTerminated {
             guard let bundleID = app.bundleIdentifier, !bundleID.isEmpty else { continue }
             if bundleID == "com.apple.MenuBarAgent" { continue }
+            if !MenuBarItemService.mayOwnStatusItems(bundleURL: app.bundleURL, bundleIdentifier: bundleID) {
+                continue
+            }
             if !hidden.contains(bundleID) {
                 allowed.insert(bundleID)
             }
@@ -532,9 +539,11 @@ final class MenuBarManager: NSObject {
     }
 
     private func applyNativeVisibility() {
-        nativeHideTask?.cancel()
         let hidden = preferences.hiddenBundleIdentifiers
         guard !hidden.isEmpty else {
+            nativeHideTask?.cancel()
+            nativeHideTask = nil
+            pendingAllowedBundles = nil
             lastAppliedAllowedBundles = nil
             nativeVisibility.show()
             return
@@ -544,11 +553,25 @@ final class MenuBarManager: NSObject {
         if nativeVisibility.isActive, lastAppliedAllowedBundles == allowed {
             return
         }
+        if pendingAllowedBundles == allowed, nativeHideTask != nil {
+            return
+        }
 
+        nativeHideTask?.cancel()
+        pendingAllowedBundles = allowed
         nativeHideTask = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled, self.isHidden else { return }
             let succeeded = await self.nativeVisibility.hide(allowedBundles: allowed)
-            guard !Task.isCancelled, self.isHidden else { return }
+            guard !Task.isCancelled, self.isHidden else {
+                if self.pendingAllowedBundles == allowed {
+                    self.pendingAllowedBundles = nil
+                }
+                return
+            }
+            if self.pendingAllowedBundles == allowed {
+                self.pendingAllowedBundles = nil
+                self.nativeHideTask = nil
+            }
             if succeeded {
                 self.lastAppliedAllowedBundles = allowed
             } else if !self.nativeVisibility.isActive {
@@ -584,6 +607,7 @@ final class MenuBarManager: NSObject {
                 installLegacySpacer()
             }
         } else {
+            pendingAllowedBundles = nil
             lastAppliedAllowedBundles = nil
             nativeVisibility.show()
             removeLegacySpacer()

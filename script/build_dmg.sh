@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # 构建可分发的 macOS 安装包（DMG）。
 #
-#   ./script/build_dmg.sh                # 当前架构 release 包
+#   ./script/build_dmg.sh                # 当前架构 release 包（默认自动将构建号 +1）
 #   UNIVERSAL=1 ./script/build_dmg.sh    # arm64 + x86_64 通用包
+#   BUMP_BUILD=0 ./script/build_dmg.sh   # 跳过构建号自增（如同版本打包第二个架构时）
 #   APP_VERSION=1.2.0 BUILD_NUMBER=42 ./script/build_dmg.sh
 #   SIGN_IDENTITY="Developer ID Application: ..." ./script/build_dmg.sh
 #
@@ -21,9 +22,8 @@ DMG_LAYOUT="${DMG_LAYOUT:-1}"
 SCREEN_CAPTURE_USAGE="BarTuck 需要屏幕录制权限以捕获已收纳的状态栏图标并在浮窗栏中显示。"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# 版本号唯一来源：App/AppVersion.swift，避免脚本与包内信息不一致。
-APP_VERSION="${APP_VERSION:-$(sed -n 's/.*static let marketing = "\([^"]*\)".*/\1/p' "$ROOT_DIR/App/AppVersion.swift" | head -1)}"
-BUILD_NUMBER="${BUILD_NUMBER:-$(sed -n 's/.*static let build = "\([^"]*\)".*/\1/p' "$ROOT_DIR/App/AppVersion.swift" | head -1)}"
+VERSION_FILE="$ROOT_DIR/App/AppVersion.swift"
+BUMP_BUILD="${BUMP_BUILD:-1}"
 DIST_DIR="$ROOT_DIR/dist"
 RESOURCES_SRC="$ROOT_DIR/Resources"
 ICON_SOURCE="$RESOURCES_SRC/AppIcon.icns"
@@ -40,6 +40,20 @@ MOUNTED_VOLUME=""
 log()  { printf '\033[1m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[33m警告:\033[0m %s\n' "$*" >&2; }
 fail() { printf '\033[31m错误:\033[0m %s\n' "$*" >&2; exit 1; }
+
+# 每次编译默认将构建号 +1；显式传入 BUILD_NUMBER 或 BUMP_BUILD=0 时跳过。
+if [ -z "${BUILD_NUMBER:-}" ] && [ "$BUMP_BUILD" != "0" ]; then
+  CURRENT_BUILD="$(sed -n 's/.*static let build = "\([0-9][0-9]*\)".*/\1/p' "$VERSION_FILE" | head -1)"
+  if [ -n "$CURRENT_BUILD" ]; then
+    NEXT_BUILD=$((CURRENT_BUILD + 1))
+    sed -i '' "s/static let build = \"$CURRENT_BUILD\"/static let build = \"$NEXT_BUILD\"/" "$VERSION_FILE"
+    log "构建号自增：$CURRENT_BUILD -> $NEXT_BUILD"
+  fi
+fi
+
+# 版本号唯一来源：App/AppVersion.swift，避免脚本与包内信息不一致。
+APP_VERSION="${APP_VERSION:-$(sed -n 's/.*static let marketing = "\([^"]*\)".*/\1/p' "$VERSION_FILE" | head -1)}"
+BUILD_NUMBER="${BUILD_NUMBER:-$(sed -n 's/.*static let build = "\([^"]*\)".*/\1/p' "$VERSION_FILE" | head -1)}"
 
 cleanup() {
   if [ -n "$MOUNTED_VOLUME" ] && [ -d "$MOUNTED_VOLUME" ]; then
@@ -154,19 +168,36 @@ ICON_KEY="$(plutil -extract CFBundleIconFile raw "$APP_CONTENTS/Info.plist")"
 # 4. 签名
 # ---------------------------------------------------------------------------
 xattr -cr "$APP_BUNDLE"
+if [ -z "$SIGN_IDENTITY" ] && command -v security >/dev/null 2>&1; then
+  if security find-identity -v -p codesigning 2>/dev/null | grep -q '"ZzerFu Local Sign"'; then
+    SIGN_IDENTITY="ZzerFu Local Sign"
+  fi
+fi
+
 if [ -n "$SIGN_IDENTITY" ]; then
-  log "签名：${SIGN_IDENTITY}（Hardened Runtime + 时间戳）"
-  codesign --force --options runtime --timestamp \
-    --identifier "$BUNDLE_ID" \
-    --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
-  SIGN_LABEL="$SIGN_IDENTITY"
+  if [[ "$SIGN_IDENTITY" == *"Developer ID Application"* ]]; then
+    log "签名：${SIGN_IDENTITY}（Hardened Runtime + 时间戳）"
+    codesign --force --options runtime --timestamp \
+      --identifier "$BUNDLE_ID" \
+      --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+    SIGN_LABEL="$SIGN_IDENTITY"
+    IS_LOCAL_SIGN=0
+  else
+    log "签名：${SIGN_IDENTITY}（本地证书，无公证时间戳）"
+    codesign --force --timestamp=none \
+      --identifier "$BUNDLE_ID" \
+      --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+    SIGN_LABEL="$SIGN_IDENTITY (local)"
+    IS_LOCAL_SIGN=1
+  fi
 else
-  log "签名：ad-hoc（本机无 Developer ID 证书）"
+  log "签名：ad-hoc（本机无可用签名证书）"
   codesign --force --sign - \
     --identifier "$BUNDLE_ID" \
     --requirements "=designated => identifier \"$BUNDLE_ID\"" \
     "$APP_BUNDLE"
   SIGN_LABEL="ad-hoc"
+  IS_LOCAL_SIGN=1
 fi
 codesign --verify --deep --strict "$APP_BUNDLE" || fail "签名校验失败"
 touch "$APP_BUNDLE"
@@ -284,6 +315,10 @@ if [ "$SIGN_LABEL" = "ad-hoc" ]; then
   printf '\n'
   warn "ad-hoc 签名无法通过 Gatekeeper 公证：分发到其他 Mac 时，首次打开需右键『打开』，"
   warn "或执行 xattr -dr com.apple.quarantine \"/Applications/$APP_NAME.app\"。"
+  warn "正式对外分发请使用 Developer ID 证书并公证：SIGN_IDENTITY=\"Developer ID Application: ...\" $0"
+elif [ "$IS_LOCAL_SIGN" = "1" ]; then
+  printf '\n'
+  warn "本地自签名证书（非 Developer ID 公证）：本机可保持稳定签名身份，分发到其他 Mac 首次打开仍需信任或右键『打开』。"
   warn "正式对外分发请使用 Developer ID 证书并公证：SIGN_IDENTITY=\"Developer ID Application: ...\" $0"
 else
   printf '  Gatekeeper %s\n' "$GATEKEEPER_LINE"

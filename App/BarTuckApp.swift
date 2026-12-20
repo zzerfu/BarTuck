@@ -36,7 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.showMainWindow(tab: .overview)
         }
         manager.onOpenSettings = { [weak self] in
-            self?.showMainWindow(tab: .settings)
+            self?.showMainWindow(tab: .overview)
         }
         manager.start()
 
@@ -44,6 +44,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !permissions.accessibility {
             showMainWindow()
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        NativeMenuBarVisibility.shared.show()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -71,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc
     private func openSettings() {
-        showMainWindow(tab: .settings)
+        showMainWindow(tab: .overview)
     }
 
     @objc
